@@ -16,12 +16,13 @@ from sqlalchemy.orm import Session
 
 from Server.core.config import AttachmentSettings
 from Server.models import (
-    AttachmentPart, AttachmentRecipient, AttachmentRequestWindow, BrowserAccount, BrowserDevice,
+    AttachmentPart, AttachmentRecipient, AttachmentRequestWindow, BrowserAccount, BrowserDevice, ChatGroup,
     GroupAccountMember, MediaAttachment,
 )
 from Server.models.media_attachment import ACTIVE, UNCOMMITTED
 from Server.schemas.media_attachment import AttachmentReservation, AttachmentStatus, UploadedPart
 from Server.services.attachment_layout import FORMAT_VERSION, AttachmentLayout
+from Server.services.delivery_retention import lock_revocation
 from Server.services.group_access import is_approved
 from Server.services.media_storage import MediaStorage, MediaStorageError, MediaStorageObjectMissing
 
@@ -349,6 +350,8 @@ def cancel(db: Session, owner: Owner, attachment_id: UUID) -> None:
 
 
 def readable(db: Session, owner: Owner, attachment_id: UUID) -> MediaAttachment:
+    lock_revocation(db)
+    _ = db.get(ChatGroup, owner.group_id, with_for_update={"read": True})
     check_owner_access(db, owner)
     attachment = db.scalar(select(MediaAttachment).join(
         AttachmentRecipient, AttachmentRecipient.attachment_id == MediaAttachment.attachment_id,

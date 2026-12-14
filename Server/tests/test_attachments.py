@@ -20,17 +20,22 @@ from Server.core.config import MIB, get_attachment_settings, get_settings
 from Server.main import app
 from Server.models import (
     AttachmentPart, AttachmentRecipient, BrowserAccount, BrowserDevice, BrowserSession, ChatGroup,
-    GroupAccountMember, GroupEpoch, MediaAttachment, Message, MessageAttachment, User,
+    EpochMember, GroupAccountMember, GroupEpoch, MediaAttachment, MembershipDelivery, Message, MessageAttachment, User,
 )
 from Server.models.api_credential import digest_api_token
 from Server.routes import attachments as routes
+from Server.schemas.archive_batch import ArchiveBatch
+from Server.schemas.archive_receipt import ArchiveReceipt
+from Server.schemas.archived_message_response import ArchivedMessageResponse
 from Server.schemas.media_attachment import AttachmentReservation, AttachmentStatus
 from Server.services import attachments
 from Server.services.attachment_layout import AttachmentLayout
 from Server.services.browser_auth import COOKIE
+from Server.services.delivery_retention import prune
 from Server.services.media_storage import MediaStorage, MediaStorageConnectionError, MediaStorageObjectMissing, ObjectMetadata, ObjectStream
 
 from .test_browser_auth import HEADERS, ORIGIN
+from .test_message_archive import packet
 from .test_registration_and_invitation_migration import migrated as migrated, migration_engine as migration_engine
 
 
@@ -92,6 +97,8 @@ class GarageDouble:
         return ObjectMetadata(len(data), {"attachment-id": marker})
 
     def open_download(self, key: str, byte_range: tuple[int, int] | None = None) -> ObjectStream:
+        if key not in self.objects:
+            raise MediaStorageObjectMissing("Synthetic missing object")
         _, data = self.objects[key]
         content_range = None
         if byte_range is not None:
@@ -152,11 +159,14 @@ def rig(migrated: Engine, monkeypatch: pytest.MonkeyPatch) -> Iterator[Rig]:
                                   token_digest=digest_api_token(device + "-token"),
                                   expires_at=datetime.now(UTC) + timedelta(days=1)))
         for group in ("chat", "other"):
-            db.add(ChatGroup(group_id=group, group_name=group, founder_user_id="owner"))
+            db.add(ChatGroup(group_id=group, group_name=group, founder_user_id="owner", policy="equal-member",
+                             next_transcript_index=2 if group == "chat" else 1))
             db.flush()
             for name in ("owner", "recipient"):
                 db.add(GroupAccountMember(group_id=group, account_id=accounts[name]))
             db.add(GroupEpoch(group_id=group, epoch=0))
+            db.flush()
+            db.add_all(EpochMember(group_id=group, epoch=0, user_id=name) for name in ("owner", "recipient"))
         db.flush()
         db.add(Message(group_id="chat", message_id=message_id, epoch=0, transcript_index=1,
                        encrypted_sender_data=b"sender", ciphertext=b"message"))
@@ -190,14 +200,10 @@ def upload(client: TestClient, data: AttachmentReservation | None = None) -> str
 
 
 def publish(rig: Rig, attachment_id: UUID) -> None:
-    # Milestone 3 will make these writes in the archive publication transaction.
-    with rig.factory.begin() as db:
-        item = db.get_one(MediaAttachment, attachment_id, with_for_update=True)
-        assert item.state == "uploaded" and item.expires_at > datetime.now(UTC)
-        db.add(MessageAttachment(group_id="chat", message_id=rig.message_id, attachment_id=attachment_id, position=0))
-        for name in ("owner", "recipient"):
-            db.add(AttachmentRecipient(attachment_id=attachment_id, account_id=rig.accounts[name]))
-        item.state = "committed"
+    url = "/api/groups/chat/messages/" + str(uuid4())
+    with rig.client() as client:
+        response = client.put(url, json={**packet(), "attachment_ids": [str(attachment_id)]}, headers=HEADERS)
+        assert response.status_code == 200, response.text
 
 
 def test_reservation_and_exact_maximum_without_allocating_a_large_body(rig: Rig) -> None:
@@ -504,3 +510,136 @@ def test_cleanup_recovers_after_postgres_commit_failure(rig: Rig) -> None:
         assert attachments.cleanup_batch(db, rig.storage, 10) == (1, 0)
     with rig.factory() as db:
         assert db.scalar(select(MediaAttachment.state)) == "deleted"
+
+
+def test_publication_links_snapshot_epoch_accounts_and_retry_after_pruning(rig: Rig) -> None:
+    with rig.factory.begin() as db:
+        # Current group access alone is insufficient to become a recipient.
+        db.add(GroupAccountMember(group_id="chat", account_id=rig.accounts["newcomer"]))
+    with rig.client() as owner, rig.client("newcomer") as newcomer, rig.client("replacement") as replacement:
+        attachment_ids: list[str] = []
+        for _ in range(2):
+            url = upload(owner)
+            assert owner.post(url + "/complete", headers=HEADERS).status_code == 200
+            attachment_ids.append(url.rsplit("/", 1)[1])
+        archive_url = "/api/groups/chat/messages/" + str(uuid4())
+        payload = {**packet(), "attachment_ids": attachment_ids}
+        result = owner.put(archive_url, json=payload, headers=HEADERS)
+        assert result.status_code == 200 and ArchiveReceipt.model_validate_json(result.content).transcript_index == 2
+        assert owner.put(archive_url, json=payload, headers=HEADERS).json() == result.json()
+        archive = ArchiveBatch.model_validate_json(owner.get("/api/groups/chat/epochs/0/messages").content)
+        assert archive.accepted == 2 and archive.messages[1].attachment_ids == [UUID(value) for value in attachment_ids]
+        history = ArchivedMessageResponse.model_validate_json(owner.get("/api/groups/chat/messages/2").content)
+        assert history.attachment_ids == [UUID(value) for value in attachment_ids]
+        assert owner.put(archive_url, json=packet(), headers=HEADERS).status_code == 409
+        assert owner.put(archive_url, json={**payload, "attachment_ids": attachment_ids[::-1]}, headers=HEADERS).status_code == 409
+        assert owner.put("/api/groups/chat/messages/" + str(uuid4()), json=payload, headers=HEADERS).status_code == 409
+
+        with rig.factory.begin() as db:
+            assert set(db.scalars(select(AttachmentRecipient.account_id))) == {rig.accounts["owner"], rig.accounts["recipient"]}
+            group = db.get_one(ChatGroup, "chat")
+            assert group.next_transcript_index == 3
+            db.add(GroupEpoch(group_id="chat", epoch=1))
+            db.flush()
+            for device in ("owner", "recipient"):
+                db.add(MembershipDelivery(
+                    delivery_id=uuid4(), group_id="chat", epoch=1, recipient_user_id=device,
+                    kind="rotation", payload=b"commit", leaf_user_ids=["owner", "recipient", "newcomer"],
+                    acknowledged=True,
+                ))
+            db.flush()
+            prune(db, group, 1)
+            db.add(EpochMember(group_id="chat", epoch=1, user_id="newcomer"))
+        assert owner.get("/api/groups/chat/epochs/0/messages").status_code == 410
+        assert owner.put(archive_url, json=payload, headers=HEADERS).json() == result.json()
+        assert owner.put(archive_url, json={**payload, "attachment_ids": attachment_ids[::-1]}, headers=HEADERS).status_code == 409
+        assert owner.put(archive_url, json={**payload, "ciphertext": "YQ=="}, headers=HEADERS).status_code == 409
+        for attachment_id in attachment_ids:
+            path = BASE + "/" + attachment_id + "/content"
+            assert replacement.get(path).content == DATA
+            assert newcomer.get(path).status_code == 404
+
+
+def test_failed_attachment_publication_is_atomic_and_does_not_consume_seventh_slot(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with rig.client() as client, rig.client("recipient") as recipient:
+        ready_url = upload(client)
+        assert client.post(ready_url + "/complete", headers=HEADERS).status_code == 200
+        ready_id = ready_url.rsplit("/", 1)[1]
+        incomplete = str(reserve(client).attachment_id)
+        message_base = "/api/groups/chat/messages/"
+        message = message_base + str(uuid4())
+        for _ in range(5):
+            assert client.put(message_base + str(uuid4()), json=packet(), headers=HEADERS).status_code == 200
+        assert client.put(message, json={**packet(), "attachment_ids": [ready_id, ready_id]}, headers=HEADERS).status_code == 422
+        for payload, browser, path in (
+            ({**packet(), "attachment_ids": [ready_id, incomplete]}, client, message),
+            ({**packet(), "attachment_ids": [ready_id]}, recipient, message),
+            ({**packet(), "attachment_ids": [ready_id]}, client, "/api/groups/other/messages/" + str(uuid4())),
+        ):
+            denied = browser.put(path, json=payload, headers=HEADERS)
+            assert denied.status_code == 409 and denied.headers["X-Archive-Rejection"] == "attachment-unavailable"
+        assert client.get("/api/groups/chat/epochs/0/messages").json()["accepted"] == 6
+        assert AttachmentStatus.model_validate_json(client.get(ready_url).content).state == "uploaded"
+        with rig.factory() as db:
+            assert db.scalar(select(MessageAttachment.attachment_id)) is None
+            assert db.scalar(select(AttachmentRecipient.attachment_id)) is None
+
+        monkeypatch.setenv("MEDIA_ATTACHMENT_MAX_MESSAGE_PLAINTEXT_BYTES", "11")
+        get_attachment_settings.cache_clear()
+        assert client.put(message, json={**packet(), "attachment_ids": [ready_id]}, headers=HEADERS).status_code == 409
+        monkeypatch.setenv("MEDIA_ATTACHMENT_MAX_MESSAGE_PLAINTEXT_BYTES", "5000000000")
+        get_attachment_settings.cache_clear()
+        assert client.put(message, json={**packet(), "attachment_ids": [ready_id]}, headers=HEADERS).json()["transcript_index"] == 7
+        assert client.get("/api/groups/chat/epochs/0/messages").json()["accepted"] == 7
+        assert client.put(message_base + str(uuid4()), json=packet(), headers=HEADERS).headers["X-Archive-Rejection"] == "epoch-full"
+
+
+def test_archive_handles_epoch_change_while_file_uploads_and_expired_upload(rig: Rig) -> None:
+    with rig.client() as client:
+        url = upload(client)
+        attachment_id = url.rsplit("/", 1)[1]
+        with rig.factory.begin() as db:
+            db.add(GroupEpoch(group_id="chat", epoch=1))
+            db.flush()
+            db.add(EpochMember(group_id="chat", epoch=1, user_id="owner"))
+        assert client.post(url + "/complete", headers=HEADERS).status_code == 200
+        archive_url = "/api/groups/chat/messages/" + str(uuid4())
+        assert client.put(archive_url, json={**packet(), "attachment_ids": [attachment_id]},
+                          headers=HEADERS).headers["X-Archive-Rejection"] == "epoch-closed"
+        with rig.factory.begin() as db:
+            row = db.get_one(MediaAttachment, UUID(attachment_id))
+            row.created_at = datetime.now(UTC) - timedelta(hours=2)
+            row.expires_at = datetime.now(UTC) - timedelta(hours=1)
+        assert client.put(archive_url, json={**packet(1), "attachment_ids": [attachment_id]},
+                          headers=HEADERS).headers["X-Archive-Rejection"] == "attachment-unavailable"
+        good_url = upload(client)
+        assert client.post(good_url + "/complete", headers=HEADERS).status_code == 200
+        assert client.put(archive_url, json={**packet(1), "attachment_ids": [good_url.rsplit("/", 1)[1]]},
+                          headers=HEADERS).status_code == 200
+        with rig.factory() as db:
+            assert list(db.scalars(select(AttachmentRecipient.account_id))) == [rig.accounts["owner"]]
+
+
+def test_membership_removal_blocks_publication_and_missing_ciphertext_returns_not_found(rig: Rig) -> None:
+    with rig.client() as owner, rig.client("recipient") as recipient:
+        first = upload(owner)
+        assert owner.post(first + "/complete", headers=HEADERS).status_code == 200
+        committed = UUID(first.rsplit("/", 1)[1])
+        publish(rig, committed)
+        rig.garage.delete(f"attachments/{committed}")
+        assert recipient.get(first + "/content").status_code == 404
+
+        pending = upload(owner)
+        assert owner.post(pending + "/complete", headers=HEADERS).status_code == 200
+        with rig.factory.begin() as db:
+            _ = db.execute(delete(GroupAccountMember).where(
+                GroupAccountMember.group_id == "chat", GroupAccountMember.account_id == rig.accounts["owner"],
+            ))
+        assert owner.put("/api/groups/chat/messages/" + str(uuid4()),
+                         json={**packet(), "attachment_ids": [pending.rsplit("/", 1)[1]]},
+                         headers=HEADERS).status_code == 403
+        with rig.factory() as db:
+            assert db.get_one(MediaAttachment, UUID(pending.rsplit("/", 1)[1])).state == "uploaded"
+            assert db.get_one(ChatGroup, "chat").next_transcript_index == 3

@@ -164,3 +164,89 @@ def test_abort_partial_multipart(storage: MediaStorage) -> None:
     finally:
         for pending_id in storage.multipart_ids(key):
             storage.abort_multipart(key, pending_id)
+
+
+def test_encrypted_attachment_archive_and_authorized_read_from_garage(storage: MediaStorage) -> None:
+    from datetime import UTC, datetime, timedelta
+    from hashlib import sha256
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+
+    from SecurityPY import (
+        AttachmentEncryptor, AttachmentIdentity, AttachmentLayout, AttachmentMetadata, decrypt_attachment_chunk,
+    )
+    from Server.core.database import Base
+    from Server.models import (
+        BrowserAccount, BrowserDevice, ChatGroup, EpochMember, GroupAccountMember, GroupEpoch, MediaAttachment, User,
+    )
+    from Server.schemas.encrypted_message_upload import EncryptedMessageUpload
+    from Server.services import archive, attachments
+
+    storage.check_bucket()
+    group_id = str(uuid4())
+    media_id = uuid4()
+    reservation_id = uuid4()
+    identity = AttachmentIdentity(group_id, str(reservation_id))
+    key = f"integration-tests/{media_id}/archived-ciphertext.bin"
+    plaintext = b"synthetic video data\x00" + token_bytes(32)
+    sender = AttachmentEncryptor(AttachmentMetadata(
+        identity, "development-video.mp4", "video/mp4", "video", AttachmentLayout(len(plaintext)),
+    ))
+    wire = sender.encrypt_chunk(plaintext)
+    descriptor = sender.descriptor(str(media_id))
+    assert plaintext not in wire and descriptor.key.encode() not in wire and b"development-video.mp4" not in wire
+    engine = create_engine("sqlite://")
+    try:
+        upload_id = storage.initiate_multipart(key, str(media_id))
+        etag = storage.upload_part(key, upload_id, 1, wire)
+        storage.complete_multipart(key, upload_id, [(1, etag)])
+        assert storage.metadata(key).size == len(wire)
+        verified = sha256()
+        with closing(storage.open_download(key)) as stream:
+            while block := stream.read():
+                verified.update(block)
+        assert verified.hexdigest() == descriptor.ciphertext_sha256
+
+        Base.metadata.create_all(engine)
+        issuer, recipient = uuid4(), uuid4()
+        now = datetime.now(UTC)
+        with Session(engine) as db, db.begin():
+            for name, account in (("live-sender", issuer), ("live-receiver", recipient)):
+                signing_key = sha256(name.encode()).digest()
+                db.add(BrowserAccount(account_id=account, username=name, password_salt=b"s", password_hash=b"h"))
+                db.add(User(user_id=name, display_name=name, websocket_url="", signing_public_key=signing_key))
+                db.flush()
+                db.add(BrowserDevice(device_id=name, account_id=account, group_approved=True, signing_public_key=signing_key))
+            db.flush()
+            db.add(ChatGroup(group_id=group_id, group_name="Live test", founder_user_id="live-sender", policy="equal-member"))
+            db.flush()
+            db.add(GroupEpoch(group_id=group_id, epoch=0))
+            db.add_all(GroupAccountMember(group_id=group_id, account_id=owner) for owner in (issuer, recipient))
+            db.flush()
+            db.add_all(EpochMember(group_id=group_id, epoch=0, user_id=name) for name in ("live-sender", "live-receiver"))
+            db.add(MediaAttachment(
+                attachment_id=media_id, reservation_id=reservation_id, group_id=group_id, account_id=issuer, device_id="live-sender",
+                storage_key=key, plaintext_bytes=len(plaintext), ciphertext_bytes=len(wire), actual_bytes=len(wire),
+                ciphertext_digest=verified.digest(), format_version=1, chunk_bytes=8 * 1024 * 1024,
+                state="uploaded", created_at=now, expires_at=now + timedelta(hours=1), completed_at=now,
+            ))
+        with Session(engine) as db:
+            message = EncryptedMessageUpload.model_validate({
+                "epoch": 0, "ciphertext": "Y2lwaGVydGV4dA==", "encrypted_sender_data": "c2VuZGVy", "attachment_ids": [media_id],
+            })
+            receipt = archive.upload(db, group_id, uuid4(), "live-sender", message)
+            assert receipt.transcript_index == 1
+            with db.begin():
+                item = attachments.readable(db, attachments.Owner(group_id, recipient, "live-receiver"), media_id)
+                assert item.state == "committed" and item.storage_key == key
+            with closing(storage.open_download(key, (0, len(wire) - 1))) as stream:
+                assert decrypt_attachment_chunk(descriptor, identity, 0, stream.read()) == plaintext
+                assert not stream.read()
+    finally:
+        engine.dispose()
+        for pending_id in storage.multipart_ids(key):
+            storage.abort_multipart(key, pending_id)
+        if storage.exists(key) and storage.metadata(key).metadata.get("attachment-id") == str(media_id):
+            storage.delete(key)
+        assert not storage.exists(key)

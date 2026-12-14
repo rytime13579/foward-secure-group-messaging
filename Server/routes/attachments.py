@@ -17,7 +17,9 @@ from Server.core.config import AttachmentSettings, S3_MAX_PARTS, get_attachment_
 from Server.core.dependencies import browser_cookie
 from Server.schemas.media_attachment import AttachmentLimits, AttachmentReservation, AttachmentStatus, UploadedPart
 from Server.services import attachments, browser_auth
-from Server.services.media_storage import MediaStorage, MediaStorageError, ObjectStream, get_media_storage
+from Server.services.media_storage import (
+    MediaStorage, MediaStorageError, MediaStorageObjectMissing, ObjectStream, get_media_storage,
+)
 
 from .groups import Database, GroupId
 
@@ -202,7 +204,10 @@ def open_download(
         expected_size = end - start + 1
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
     headers["Content-Length"] = str(expected_size)
-    stream = auth.store.open_download(key, bounds)
+    try:
+        stream = auth.store.open_download(key, bounds)
+    except MediaStorageObjectMissing:
+        raise HTTPException(404, "Attachment ciphertext is unavailable", headers=NO_STORE) from None
     if stream.size != expected_size or stream.content_range != headers.get("Content-Range"):
         stream.close()
         raise MediaStorageError("Unexpected ciphertext response")

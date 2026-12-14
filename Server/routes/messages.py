@@ -32,6 +32,8 @@ def archive_errors() -> Generator[None, None, None]:
             raise HTTPException(409, "The active epoch is full", headers={"X-Archive-Rejection": "epoch-full"}) from None
         except archive.ArchiveClosed:
             raise HTTPException(409, "The message epoch has closed", headers={"X-Archive-Rejection": "epoch-closed"}) from None
+        except archive.AttachmentUnavailable as exc:
+            raise HTTPException(409, str(exc), headers={"X-Archive-Rejection": "attachment-unavailable"}) from None
         except archive.ArchiveNotFound as exc:
             raise HTTPException(404, str(exc)) from exc
         except archive.ArchivePruned as exc:
@@ -39,7 +41,7 @@ def archive_errors() -> Generator[None, None, None]:
 
 
 @router.get(
-    "/{group_id}/epochs/{epoch}/messages", summary="Read an enrolled device's epoch batch",
+    "/{group_id}/epochs/{epoch}/messages", response_model_exclude_unset=True, summary="Read an enrolled device's epoch batch",
     responses={403: {"description": "Caller lacks membership in this epoch"},
                404: {"description": "Unknown group"}, 410: {"description": "Acknowledged batch was pruned"}},
 )
@@ -61,8 +63,11 @@ def upload(
     db: Database
 ) -> ArchiveReceipt:
     """Supply a client UUID and standard Base64 for encrypted_sender_data and ciphertext.
-    Identical retries return the original server-assigned transcript index.
+    Optionally supply the ordered UUIDs of verified uploads owned by this browser.
+    Identical ciphertext and attachment-list retries return the original transcript index.
     """
+    if packet.attachment_ids and not caller.is_browser:
+        raise HTTPException(403, "An approved browser session is required to publish attachments")
     with archive_errors():
         return archive.upload(db, group_id, message_ref, caller.user_id, packet)
 
@@ -87,7 +92,7 @@ def status(
         return archive.status(db, group_id, caller.user_id, epoch)
 
 
-@router.get("/{group_id}/messages/{message_ref}", summary="Retrieve ciphertext by transcript index",
+@router.get("/{group_id}/messages/{message_ref}", response_model_exclude_unset=True, summary="Retrieve ciphertext by transcript index",
             responses={403: {"description": "Current membership required"},
                         404: {"description": "Unknown group or index outside readable history"}})
 
