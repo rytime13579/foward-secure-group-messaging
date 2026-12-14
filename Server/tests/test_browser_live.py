@@ -14,7 +14,7 @@ from Server.services import browser_presence
 from Server.services.browser_auth import COOKIE
 from Server.services.groups import store_epoch
 
-from .test_browser_auth import HEADERS, ORIGIN, auth, bind, browser_settings as browser_settings
+from .test_browser_auth import HEADERS, ORIGIN, approve_signin, auth, bind, browser_settings as browser_settings
 from .test_user_directory_and_key_packages import engine as engine
 
 
@@ -38,8 +38,9 @@ def test_handshake_rejects_wrong_origin_or_unenrolled_sessions(origin: str | Non
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
 def test_presence_preserves_continuity_across_tabs_and_expires_stale_sockets(engine: Engine) -> None:
     with TestClient(app, base_url=ORIGIN) as first, TestClient(app, base_url=ORIGIN) as second:
-        older = bind(first, Ed25519PrivateKey.generate(), auth(first, "signup"))
-        younger = bind(second, Ed25519PrivateKey.generate(), auth(second, "signin"))
+        root_key = Ed25519PrivateKey.generate()
+        older = bind(first, root_key, auth(first, "signup"))
+        younger = approve_signin(first, root_key, second, Ed25519PrivateKey.generate(), auth(second, "signin"))
         original, other_tab, peer = uuid4(), uuid4(), uuid4()
         start = datetime.now(UTC)
 

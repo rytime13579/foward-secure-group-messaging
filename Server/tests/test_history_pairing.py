@@ -14,7 +14,7 @@ from Server.schemas.history_pairing import PairingEnvelope, PairingView
 from Server.schemas.public_key_package import encode_binary
 from Server.services import browser_auth, history_pairing
 
-from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, auth, bind, browser_settings as browser_settings
+from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, approve_signin, auth, bind, browser_settings as browser_settings
 from .test_user_directory_and_key_packages import engine as engine
 
 pytestmark = pytest.mark.parametrize("engine", ["postgres"], indirect=True)
@@ -55,8 +55,9 @@ def test_pairing_rejects_cross_account_wrong_origin_and_replay(engine: Engine) -
     ):
         pending = auth(requester, "signup")
         assert requester.post(BASE, headers=HEADERS, json={"public_key": PUBLIC}).status_code == 403
-        _ = bind(requester, Ed25519PrivateKey.generate(), pending)
-        _ = bind(trusted, Ed25519PrivateKey.generate(), auth(trusted, "signin"))
+        root_key = Ed25519PrivateKey.generate()
+        _ = bind(requester, root_key, pending)
+        _ = approve_signin(requester, root_key, trusted, Ed25519PrivateKey.generate(), auth(trusted, "signin"))
         other = outsider.post("/api/browser/signup", headers=HEADERS, json=ACCOUNT | {"username": "other-pairing"})
         assert other.status_code == 201
         _ = bind(outsider, Ed25519PrivateKey.generate(), BrowserSessionView.model_validate_json(other.content))
@@ -82,8 +83,9 @@ def test_pairing_rejects_cross_account_wrong_origin_and_replay(engine: Engine) -
 
 def test_pairing_rejects_expired_and_revoked_requests(engine: Engine) -> None:
     with TestClient(app, base_url=ORIGIN) as requester, TestClient(app, base_url=ORIGIN) as trusted:
-        _ = bind(requester, Ed25519PrivateKey.generate(), auth(requester, "signup"))
-        device = bind(trusted, Ed25519PrivateKey.generate(), auth(trusted, "signin"))
+        root_key = Ed25519PrivateKey.generate()
+        _ = bind(requester, root_key, auth(requester, "signup"))
+        device = approve_signin(requester, root_key, trusted, Ed25519PrivateKey.generate(), auth(trusted, "signin"))
         expired = create(requester)
         with Session(engine) as db, db.begin():
             db.get_one(HistoryPairing, expired.pairing_id).expires_at = browser_auth.now() - timedelta(seconds=1)

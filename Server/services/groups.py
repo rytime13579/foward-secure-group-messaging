@@ -94,7 +94,7 @@ def remove_account_without_leaves(db: Session, group_id: str, account_id: UUID, 
             raise Conflict("Publish a signed removal for the account's current devices")
         member = db.get(GroupAccountMember, (group_id, account_id))
         if member is not None:
-            group_access.remove_account(db, member)
+            group_access.remove_account(db, group, member)
             notify(db, (account_topic(account_id),))
             notify_group(db, group_id, epoch)
 
@@ -448,7 +448,7 @@ def publish(
                 group_access.expire_account_invitations(db, group_id, new_account)
                 notify(db, (account_topic(new_account),))
             if removed_account is not None:
-                group_access.remove_account(db, removed_account)
+                group_access.remove_account(db, group, removed_account)
                 notify(db, (account_topic(removed_account.account_id),))
             if equal_member:
                 epoch_rotation.clear_turn(db, group_id, previous_epoch)

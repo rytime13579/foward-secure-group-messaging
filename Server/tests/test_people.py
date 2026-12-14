@@ -19,7 +19,7 @@ from Server.schemas.public_key_package import encode_binary
 from Server.services import browser_presence, people
 
 from .legacy_groups import seed_legacy_group
-from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, bind
+from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, approve_signin, bind
 from .test_browser_auth import browser_settings as browser_settings
 from .test_browser_auth import engine as engine
 
@@ -28,14 +28,16 @@ FRIENDS = "/api/browser/friends"
 DISCOVER = "/api/browser/discover"
 
 
-def sign_in(client: TestClient, username: str, *, signup: bool = False) -> str:
+def sign_in(client: TestClient, username: str, *, signup: bool = False,
+            key: Ed25519PrivateKey | None = None, root: tuple[TestClient, Ed25519PrivateKey] | None = None) -> str:
     response = client.post(
         "/api/browser/signup" if signup else "/api/browser/signin",
         headers=HEADERS, json=ACCOUNT | {"username": username},
     )
     assert response.status_code == (201 if signup else 200), response.text
     session = BrowserSessionView.model_validate_json(response.content)
-    return bind(client, Ed25519PrivateKey.generate(), session)
+    key = key or Ed25519PrivateKey.generate()
+    return approve_signin(*root, client, key, session) if root else bind(client, key, session)
 
 
 def discover(client: TestClient, term: str) -> list[DiscoveryResult]:
@@ -79,8 +81,9 @@ def test_discovery_normalizes_usernames_and_keeps_protocol_directory(engine: Eng
         assert anonymous.post(REQUESTS, headers=HEADERS, json={"recipient_id": str(uuid4())}).status_code == 401
         assert decide(anonymous, uuid4(), "accept") == 401
         _ = sign_in(viewer, "  ALPHA-SELF  ", signup=True)
-        _ = sign_in(peer, "Alpha_Peer", signup=True)
-        peer_device = sign_in(peer, "  ALPHA_PEER ")
+        peer_key = Ed25519PrivateKey.generate()
+        peer_device = sign_in(peer, "Alpha_Peer", signup=True, key=peer_key)
+        assert sign_in(peer, "  ALPHA_PEER ", key=peer_key) == peer_device
         with Session(engine) as db, db.begin():
             db.add(User(user_id="alpha-legacy", display_name="Alpha", signing_public_key=b"k" * 32, websocket_url=""))
         first, = discover(viewer, " \t@aLpHa_  ")
@@ -107,8 +110,9 @@ def test_inbox_decisions_require_recipient_and_decline_allows_new_request() -> N
         TestClient(app, base_url=ORIGIN) as outsider,
     ):
         _ = sign_in(alice, "friend-alice", signup=True)
-        bob_device = sign_in(bob, "friend-bob", signup=True)
-        assert sign_in(bob_other, "friend-bob") != bob_device
+        bob_key = Ed25519PrivateKey.generate()
+        bob_device = sign_in(bob, "friend-bob", signup=True, key=bob_key)
+        assert sign_in(bob_other, "friend-bob", root=(bob, bob_key)) != bob_device
         _ = sign_in(outsider, "friend-outsider", signup=True)
         target, = discover(alice, "friend-bob")
         sender, = discover(bob, "friend-alice")
@@ -143,10 +147,12 @@ def test_crossed_sends_and_concurrent_acceptance_create_one_mutual_friendship(en
         TestClient(app, base_url=ORIGIN) as bob_other,
         ThreadPoolExecutor(max_workers=3) as pool,
     ):
-        _ = sign_in(alice, "race-alice", signup=True)
-        _ = sign_in(alice_other, "race-alice")
-        _ = sign_in(bob, "race-bob", signup=True)
-        _ = sign_in(bob_other, "race-bob")
+        alice_key = Ed25519PrivateKey.generate()
+        _ = sign_in(alice, "race-alice", signup=True, key=alice_key)
+        _ = sign_in(alice_other, "race-alice", root=(alice, alice_key))
+        bob_key = Ed25519PrivateKey.generate()
+        _ = sign_in(bob, "race-bob", signup=True, key=bob_key)
+        _ = sign_in(bob_other, "race-bob", root=(bob, bob_key))
         a, = discover(bob, "race-alice")
         b, = discover(alice, "race-bob")
         sends_start = Barrier(3, timeout=10)
@@ -193,8 +199,9 @@ def test_friend_invite_eligibility_and_presence_lease(engine: Engine, monkeypatc
     with (TestClient(app, base_url=ORIGIN) as alice, TestClient(app, base_url=ORIGIN) as bob,
           TestClient(app, base_url=ORIGIN) as bob_other, TestClient(app, base_url=ORIGIN) as outsider):
         alice_device = sign_in(alice, "presence-alice", signup=True)
-        bob_device = sign_in(bob, "presence-bob", signup=True)
-        other_device = sign_in(bob_other, "presence-bob")
+        bob_key = Ed25519PrivateKey.generate()
+        bob_device = sign_in(bob, "presence-bob", signup=True, key=bob_key)
+        other_device = sign_in(bob_other, "presence-bob", root=(bob, bob_key))
         _ = sign_in(outsider, "presence-outsider", signup=True)
         bob_account, = discover(alice, "presence-bob")
         alice_account, = discover(bob, "presence-alice")

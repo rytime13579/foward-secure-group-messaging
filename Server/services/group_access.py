@@ -3,7 +3,8 @@ from uuid import UUID
 from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from ..models import BrowserDevice, DeviceJoinRequest, GroupAccountMember, GroupInvitation
+from ..models import BrowserDevice, ChatGroup, DeviceJoinRequest, GroupAccountMember, GroupInvitation
+from .delivery_retention import release_unacknowledged_joins
 
 
 def is_approved(device: BrowserDevice | None) -> bool:
@@ -29,12 +30,13 @@ def cancel_device_joins(db: Session, device_id: str) -> None:
     ).values(status="cancelled"))
 
 
-def remove_account(db: Session, member: GroupAccountMember) -> None:
+def remove_account(db: Session, group: ChatGroup, member: GroupAccountMember) -> None:
     group_id, account_id = member.group_id, member.account_id
     _ = db.execute(update(DeviceJoinRequest).where(
         DeviceJoinRequest.group_id == group_id, DeviceJoinRequest.account_id == account_id,
         DeviceJoinRequest.status == "pending",
     ).values(status="cancelled"))
+    release_unacknowledged_joins(db, group, account_id)
     expire_account_invitations(db, group_id, account_id)
     db.delete(member)
 

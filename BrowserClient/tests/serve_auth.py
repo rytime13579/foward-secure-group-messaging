@@ -23,6 +23,26 @@ from run_all_tests import ROOT, compose
 
 BROWSER = ROOT / "BrowserClient"
 
+LEGACY_BROWSER_FIXTURE = """
+from uuid import uuid4
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from Server.core.database import get_session_factory
+from Server.models import BrowserAccount, BrowserDevice, User
+from Server.services.browser_auth import _password_hash
+
+username = "migrated-root-browser"
+device_id = "browser-" + "9" * 32
+salt = bytes(16)
+key = Ed25519PrivateKey.from_private_bytes(bytes(range(32))).public_key().public_bytes_raw()
+account_id = uuid4()
+with get_session_factory().begin() as db:
+    db.add(BrowserAccount(account_id=account_id, username=username, password_salt=salt,
+                          password_hash=_password_hash("test-only long passphrase", salt)))
+    db.add(User(user_id=device_id, display_name=username, signing_public_key=key, websocket_url=""))
+    db.flush()
+    db.add(BrowserDevice(device_id=device_id, account_id=account_id, signing_public_key=key, group_approved=True))
+"""
+
 
 def verify_https(port: int, ca: Path) -> str:
     context = create_default_context(cafile=str(ca))
@@ -86,6 +106,8 @@ def main(playwright_args: Sequence[str] = ()) -> int:
             )
             _ = ca.write_text(certificate + "\n", encoding="ascii")
             fingerprint = verify_https(port, ca)
+            _ = compose([*command, "exec", "-T", "api", "python", "-c", LEGACY_BROWSER_FIXTURE], env,
+                        label="Seed a migrated approved browser")
             result = run(
                 [npm, "run", "test:auth", *(["--", *playwright_args] if playwright_args else [])], cwd=BROWSER, check=False,
                 env=dict(env, BROWSER_CLIENT_AUTH_URL=env["SERVER_BROWSER_ORIGIN"],

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { approveGroupDevice, BrowserAuthError, labelDevice, listDevices, revokeDevice } from "./chat/browserAuth";
+import { approveGroupDevice, BrowserAuthError, designateRoot, labelDevice, listDevices, revokeDevice } from "./chat/browserAuth";
 import type { BrowserDevice } from "./chat/browserAuth";
 
 function deviceName(device: BrowserDevice): string {
@@ -61,6 +61,16 @@ export function Devices({ deviceId, visible, sessionEnded }: {
       {error && <p role="alert">{error}</p>}
       {devices === undefined && busy && <p>Loading devices…</p>}
       {devices?.length === 0 && <p>No enrolled devices.</p>}
+      {canApprove && !devices?.some((row) => row.is_root) && (
+        <div>
+          <p>Your root device approves new browser sign-ins. Set up a browser you can keep access to.</p>
+          <button type="button" disabled={busy} onClick={() => void perform(async () => {
+            if (deviceId === null) return;
+            await designateRoot(deviceId);
+            await load();
+          })}>Set this browser as root device</button>
+        </div>
+      )}
       {Boolean(devices?.length) && (
         <ul className="people-list" aria-label="Devices">
           {devices?.map((device) => (
@@ -68,6 +78,7 @@ export function Devices({ deviceId, visible, sessionEnded }: {
               <div className="device-details">
                 <strong>{deviceName(device)}</strong>
                 {device.device_id === deviceId && <span className="people-state">Current device</span>}
+                {device.is_root && <span className="people-state">Root device</span>}
                 {device.revoked && <span className="people-state">Revoked</span>}
                 {!device.revoked && <span className="people-state">
                   {device.group_approved ? "Approved for groups" : "Approval required"}

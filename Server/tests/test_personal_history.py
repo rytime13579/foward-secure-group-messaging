@@ -10,7 +10,7 @@ from Server.schemas.browser_identity import BrowserSessionView
 from Server.schemas.personal_history import HistoryBackupView, HistoryEntryView
 from Server.schemas.public_key_package import encode_binary
 
-from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, auth, bind, browser_settings as browser_settings
+from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, approve_signin, auth, bind, browser_settings as browser_settings
 from .test_user_directory_and_key_packages import engine as engine
 
 pytestmark = pytest.mark.parametrize("engine", ["postgres"], indirect=True)
@@ -30,8 +30,9 @@ def test_history_is_scoped_to_enrolled_accounts_and_deduplicates_blobs() -> None
     ):
         pending = auth(first, "signup")
         assert first.get(BACKUP).status_code == 403
-        _ = bind(first, Ed25519PrivateKey.generate(), pending)
-        _ = bind(second, Ed25519PrivateKey.generate(), auth(second, "signin"))
+        root_key = Ed25519PrivateKey.generate()
+        _ = bind(first, root_key, pending)
+        _ = approve_signin(first, root_key, second, Ed25519PrivateKey.generate(), auth(second, "signin"))
         other = outsider.post("/api/browser/signup", headers=HEADERS, json=ACCOUNT | {"username": "outside-history"})
         assert other.status_code == 201
         _ = bind(outsider, Ed25519PrivateKey.generate(), BrowserSessionView.model_validate_json(other.content))
@@ -68,8 +69,9 @@ def test_history_is_scoped_to_enrolled_accounts_and_deduplicates_blobs() -> None
 
 def test_backup_compare_and_swap_serializes_concurrent_browsers() -> None:
     with TestClient(app, base_url=ORIGIN) as first, TestClient(app, base_url=ORIGIN) as second:
-        _ = bind(first, Ed25519PrivateKey.generate(), auth(first, "signup"))
-        _ = bind(second, Ed25519PrivateKey.generate(), auth(second, "signin"))
+        root_key = Ed25519PrivateKey.generate()
+        _ = bind(first, root_key, auth(first, "signup"))
+        _ = approve_signin(first, root_key, second, Ed25519PrivateKey.generate(), auth(second, "signin"))
         first_backup = {"expected_version": 0, "salt": SALT, "ciphertext": PAYLOAD}
         with ThreadPoolExecutor(max_workers=2) as pool:
             initial = [pool.submit(client.put, BACKUP, headers=HEADERS, json=first_backup) for client in (first, second)]

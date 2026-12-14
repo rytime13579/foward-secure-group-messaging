@@ -1,6 +1,6 @@
 from .account_membership import DeviceJoinRequest, GroupAccountMember
 from .api_credential import ApiCredential
-from .browser_identity import BrowserAccount, BrowserDevice, BrowserLiveConnection, BrowserSession
+from .browser_identity import BrowserAccount, BrowserDevice, BrowserLiveConnection, BrowserLoginRequest, BrowserSession
 from .chat_group import ChatGroup
 from .epoch_member import EpochMember
 from .friendship import FriendRequest, Friendship
@@ -23,6 +23,7 @@ __all__ = [
     "BrowserAccount",
     "BrowserDevice",
     "BrowserLiveConnection",
+    "BrowserLoginRequest",
     "BrowserSession",
     "GroupInvitation",
     "RegistrationChallenge",

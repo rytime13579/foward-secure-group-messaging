@@ -1,6 +1,7 @@
 import os
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
+from hashlib import scrypt
 from pathlib import Path
 from uuid import uuid4
 
@@ -9,17 +10,29 @@ from alembic import command
 from alembic.config import Config
 from alembic.migration import MigrationContext
 from alembic.script import ScriptDirectory
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from fastapi.testclient import TestClient
+from pydantic import TypeAdapter
 from psycopg import Error
 from sqlalchemy import Connection, Engine, create_engine, insert, inspect, select, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 
+from Server.core import dependencies
+from Server.core.config import get_settings
 from Server.core.database import Base
+from Server.main import app
 from Server.models import (
     ApiCredential, BrowserAccount, BrowserDevice, ChatGroup, EpochMember, GroupAccountMember, GroupEpoch, GroupInvitation, KeyPackage,
-    MembershipDelivery, Message, User,
+    HistoryBackup, MembershipDelivery, Message, User,
 )
+from Server.models.api_credential import digest_api_token
+from Server.schemas.browser_identity import BrowserDeviceView
+from Server.schemas.public_key_package import decode_binary, encode_binary
+from Server.services.browser_auth import COOKIE
+
+from .test_browser_auth import ACCOUNT, HEADERS, ORIGIN, approve_signin, auth, bind, proof, read_session
 
 INITIAL = "0001_initial_schema"
 SIGNUP = "0002_registration_invites"
@@ -34,10 +47,12 @@ PRESENCE = "0010_browser_presence"
 ROTATION = "0011_epoch_rotation_turns"
 PEOPLE = "0008_people_and_devices"
 MERGED = "0012_merge_people_and_rotation"
-HEAD = "0013_account_group_access"
+GROUP_ACCESS = "0013_account_group_access"
+ROOT_DEVICE = "0014_browser_root_device"
+HEAD = "0015_approved_login_history"
 NEW_TABLES = {
     "registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
-    "browser_accounts", "browser_devices", "browser_sessions", "history_backups", "history_entries",
+    "browser_accounts", "browser_devices", "browser_sessions", "browser_login_requests", "history_backups", "history_entries",
     "group_account_members", "device_join_requests", "history_pairings", "browser_live_connections", "epoch_rotation_turns", "friend_requests", "friendships",
 }
 
@@ -92,7 +107,11 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == MERGED
+    assert revision is not None and revision.down_revision == ROOT_DEVICE
+    root_device = scripts.get_revision(ROOT_DEVICE)
+    assert root_device is not None and root_device.down_revision == GROUP_ACCESS
+    group_access = scripts.get_revision(GROUP_ACCESS)
+    assert group_access is not None and group_access.down_revision == MERGED
     merged = scripts.get_revision(MERGED)
     assert merged is not None and merged.down_revision == (PEOPLE, ROTATION)
     people = scripts.get_revision(PEOPLE)
@@ -124,9 +143,9 @@ def test_revision_and_metadata() -> None:
 @pytest.mark.parametrize(
     "previous",
     [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING,
-     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION), MERGED],
+     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION), MERGED, GROUP_ACCESS, ROOT_DEVICE],
     ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing",
-         "policy", "invitations", "presence", "rotation", "people", "both-heads", "merged"],
+         "policy", "invitations", "presence", "rotation", "people", "both-heads", "merged", "group-access", "root-device"],
 )
 def test_upgrade_paths(migration_engine: Engine, previous: str | tuple[str, ...] | None) -> None:
     with migration_engine.begin() as conn:
@@ -367,3 +386,71 @@ def test_account_membership_backfill_uses_only_current_equal_member_rosters(migr
             "first", "second", "former", "legacy",
         }
         assert not any(row.group_bootstrap for row in db.scalars(select(BrowserAccount)))
+
+
+def test_root_upgrade_preserves_trusted_sessions_and_requires_explicit_setup(
+    migration_engine: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    account_id, unfinished_id = uuid4(), uuid4()
+    trusted_key = Ed25519PrivateKey.generate()
+    device_id, token, stale_token = "trusted-browser", "migration-trusted-session", "migration-unbound-session"
+    key = trusted_key.public_key().public_bytes_raw()
+    salt = b"s" * 16
+    password_hash = scrypt(ACCOUNT["password"].encode(), salt=salt, n=2**15, r=8, p=3, maxmem=64 * 1024 * 1024)
+    with migration_engine.begin() as conn:
+        cfg = config(conn)
+        command.upgrade(cfg, GROUP_ACCESS)
+        _ = conn.execute(insert(BrowserAccount), [
+            {"account_id": account_id, "username": ACCOUNT["username"], "password_salt": salt,
+             "password_hash": password_hash, "group_bootstrap": False},
+            {"account_id": unfinished_id, "username": "unfinished", "password_salt": salt,
+             "password_hash": password_hash, "group_bootstrap": True},
+        ])
+        _ = conn.execute(insert(User).values(user_id=device_id, display_name="Trusted browser",
+                                             signing_public_key=key, websocket_url=""))
+        _ = conn.exec_driver_sql(
+            "INSERT INTO browser_devices (device_id, account_id, signing_public_key, group_approved, label) "
+            + "VALUES (%s, %s, %s, true, 'Trusted computer')", (device_id, account_id, key),
+        )
+        for session_token, account, device in ((token, account_id, device_id), (stale_token, unfinished_id, None)):
+            _ = conn.exec_driver_sql(
+                "INSERT INTO browser_sessions (session_id, token_digest, account_id, device_id, expires_at) "
+                + "VALUES (%s, %s, %s, %s, %s)",
+                (uuid4(), digest_api_token(session_token), account, device, datetime.now(UTC) + timedelta(minutes=5)),
+            )
+        _ = conn.execute(insert(HistoryBackup).values(account_id=account_id, version=1, salt=salt, ciphertext=b"x" * 48))
+        command.upgrade(cfg, "head")
+
+    monkeypatch.setenv("SERVER_DATABASE_URL", "postgresql+psycopg://unused/test")
+    monkeypatch.setenv("SERVER_BROWSER_ORIGIN", ORIGIN)
+    factory = sessionmaker(migration_engine)
+    monkeypatch.setattr(dependencies, "get_session_factory", lambda: factory)
+    get_settings.cache_clear()
+    try:
+        with (
+            TestClient(app, base_url=ORIGIN, cookies={COOKIE: token}) as trusted,
+            TestClient(app, base_url=ORIGIN, cookies={COOKIE: stale_token}) as unfinished,
+            TestClient(app, base_url=ORIGIN) as newcomer,
+        ):
+            assert read_session(trusted).device_id == device_id
+            assert trusted.get("/api/groups").status_code == 200
+            assert trusted.get(f"/api/browser/history/{ACCOUNT['username']}/backup").status_code == 200
+            device, = TypeAdapter(list[BrowserDeviceView]).validate_json(trusted.get("/api/browser/devices").content)
+            assert device.group_approved and not device.is_root
+            candidate = auth(newcomer, "signin")
+            fresh_key = Ed25519PrivateKey.generate()
+            blocked = newcomer.post("/api/browser/device", headers=HEADERS, json=proof(fresh_key, candidate))
+            assert blocked.status_code == 403 and "already approved browser" in blocked.text
+            assert unfinished.post("/api/browser/device", headers=HEADERS,
+                                   json=proof(fresh_key, read_session(unfinished))).status_code == 403
+            assert newcomer.put("/api/browser/root-device", headers=HEADERS,
+                                json={"proof_b64": encode_binary(bytes(64))}).status_code == 403
+            assert bind(trusted, trusted_key, auth(trusted, "signin")) == device_id
+            challenge = decode_binary(read_session(trusted).device_challenge)
+            signature = trusted_key.sign(b"6200 browser root setup v1\x00" + challenge)
+            setup = trusted.put("/api/browser/root-device", headers=HEADERS, json={"proof_b64": encode_binary(signature)})
+            assert setup.status_code == 200 and setup.json()["is_root"] is True
+            assert setup.json()["label"] == "Trusted computer"
+            assert approve_signin(trusted, trusted_key, newcomer, fresh_key, candidate) != device_id
+    finally:
+        get_settings.cache_clear()

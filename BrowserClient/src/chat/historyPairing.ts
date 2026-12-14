@@ -1,4 +1,5 @@
 import { request } from "./browserAuth";
+import type { HistoryEnvelope } from "./browserAuth";
 import { base64, unbase64 } from "./membershipCodec";
 import { open, seal } from "./personalHistory";
 
@@ -6,11 +7,6 @@ interface PairingRequest {
   pairing_id: string;
   public_key: string;
   expires_at: string;
-}
-
-interface Envelope {
-  public_key: string;
-  ciphertext: string;
 }
 
 const endpoint = "/api/browser/history-pairing";
@@ -44,8 +40,32 @@ export async function verifyPairingCode(account: string, code: string): Promise<
   return pairing;
 }
 
-function context(account: string, pairing: PairingRequest, sender: string): string {
-  return JSON.stringify(["group-chat history pairing envelope v1", account, pairing.pairing_id, pairing.public_key, sender]);
+type Recipient = Pick<PairingRequest, "pairing_id" | "public_key">;
+
+function context(account: string, pairing: Recipient, sender: string, approvedLogin: boolean): string {
+  const purpose = approvedLogin ? "group-chat approved login history v1" : "group-chat history pairing envelope v1";
+  return JSON.stringify([purpose, account, pairing.pairing_id, pairing.public_key, sender]);
+}
+
+export async function sealPairingSecret(
+  account: string, recipient: Recipient, secret: string, approvedLogin = false,
+): Promise<HistoryEnvelope> {
+  const pair = await crypto.subtle.generateKey(curve, false, ["deriveBits"]);
+  const sender = await publicKey(pair);
+  const aad = context(account, recipient, sender, approvedLogin);
+  const key = await sharedKey(pair.privateKey, recipient.public_key, aad);
+  return { public_key: sender, ciphertext: await seal(key, aad, secret) };
+}
+
+export async function openPairingSecret(
+  account: string, recipient: Recipient, pair: CryptoKeyPair, envelope: HistoryEnvelope, approvedLogin = false,
+): Promise<string> {
+  if (await publicKey(pair) !== recipient.public_key) throw new Error("History pairing recipient does not match.");
+  const aad = context(account, recipient, envelope.public_key, approvedLogin);
+  const key = await sharedKey(pair.privateKey, envelope.public_key, aad);
+  const secret = await open(key, aad, envelope.ciphertext);
+  if (typeof secret !== "string") throw new Error("Invalid history pairing envelope.");
+  return secret;
 }
 
 async function sharedKey(privateKey: CryptoKey, peer: string, aad: string): Promise<CryptoKey> {
@@ -77,11 +97,7 @@ export async function beginPairing(
     delivered = true;
     void (async () => {
       if (typeof data !== "string") throw new Error("Expected a history pairing envelope.");
-      const envelope = JSON.parse(data) as Envelope;
-      const aad = context(account, pairing, envelope.public_key);
-      const key = await sharedKey(pair.privateKey, envelope.public_key, aad);
-      const secret = await open(key, aad, envelope.ciphertext);
-      if (typeof secret !== "string") throw new Error("Invalid history pairing envelope.");
+      const secret = await openPairingSecret(account, pairing, pair, JSON.parse(data) as HistoryEnvelope);
       if (!signal.aborted) await received(secret);
     })().catch(() => {
       if (!signal.aborted) failed("Could not unlock history from this pairing.");
@@ -91,14 +107,10 @@ export async function beginPairing(
 }
 
 export async function approvePairing(account: string, pairing: PairingRequest, secret: string): Promise<void> {
-  const pair = await crypto.subtle.generateKey(curve, false, ["deriveBits"]);
-  const sender = await publicKey(pair);
-  const aad = context(account, pairing, sender);
-  const key = await sharedKey(pair.privateKey, pairing.public_key, aad);
-  const ciphertext = await seal(key, aad, secret);
+  const envelope = await sealPairingSecret(account, pairing, secret);
   await new Promise<void>((resolve, reject) => {
     const socket = socketFor(pairing.pairing_id);
-    socket.onopen = () => socket.send(JSON.stringify({ public_key: sender, ciphertext }));
+    socket.onopen = () => socket.send(JSON.stringify(envelope));
     socket.onmessage = ({ data }: MessageEvent<unknown>) => {
       if (data === "approved") {
         resolve();

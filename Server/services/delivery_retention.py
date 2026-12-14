@@ -1,11 +1,12 @@
 """Browser delivery eligibility and pruning under the existing per-group lock."""
 
 from hashlib import sha256
+from uuid import UUID
 
 from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
-from ..models import BrowserDevice, ChatGroup, EpochMember, GroupEpoch, MembershipDelivery, Message
+from ..models import BrowserDevice, ChatGroup, DeviceJoinRequest, EpochMember, GroupEpoch, MembershipDelivery, Message
 
 
 def lock_revocation(db: Session, *, exclusive: bool = False) -> None:
@@ -100,3 +101,23 @@ def release_revoked_device(db: Session, device_id: str) -> None:
             ):
                 compact_delivery(delivery)
             prune(db, group, delivery.epoch)
+
+
+def release_unacknowledged_joins(db: Session, group: ChatGroup, account_id: UUID) -> None:
+    """Retire welcomes and dependent deliveries for devices still joining a removed account."""
+    welcomes = list(db.scalars(select(MembershipDelivery).join(DeviceJoinRequest).where(
+        MembershipDelivery.group_id == group.group_id, ~MembershipDelivery.acknowledged,
+        DeviceJoinRequest.account_id == account_id,
+    )))
+    affected_epochs: set[int] = set()
+    for welcome in welcomes:
+        for delivery in db.scalars(select(MembershipDelivery).where(
+            MembershipDelivery.group_id == group.group_id,
+            MembershipDelivery.recipient_user_id == welcome.recipient_user_id,
+            MembershipDelivery.epoch >= welcome.epoch, ~MembershipDelivery.acknowledged,
+        )):
+            compact_delivery(delivery)
+            delivery.acknowledged = True
+            affected_epochs.add(delivery.epoch)
+    for epoch in sorted(affected_epochs):
+        prune(db, group, epoch)

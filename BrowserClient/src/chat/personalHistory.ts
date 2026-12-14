@@ -29,6 +29,7 @@ export interface PersonalMessage {
 const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const algorithm = "AES-GCM";
+const historyTimeout = () => AbortSignal.timeout(10_000);
 
 function formatRecoverySecret(key: Uint8Array): string {
   return "ghr1." + base64(key).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -105,14 +106,18 @@ export class PersonalHistory {
 
   private static async backup(account: string): Promise<Backup | null> {
     try {
-      return await request<Backup>(this.endpoint(account) + "/backup");
+      return await request<Backup>(this.endpoint(account) + "/backup", "GET", undefined, historyTimeout());
     } catch (error) {
       if (error instanceof BrowserAuthError && error.status === 404) return null;
       throw error;
     }
   }
 
-  static async unlock(account: string, passphrase: string): Promise<PersonalHistory> {
+  static async hasBackup(account: string): Promise<boolean> {
+    return await this.backup(account) !== null;
+  }
+
+  static async unlock(account: string, passphrase: string, create = true): Promise<PersonalHistory> {
     const saved = await this.backup(account);
     const salt = saved?.salt ?? base64(crypto.getRandomValues(new Uint8Array(16)));
     const history = new PersonalHistory(account, salt, await passwordKey(passphrase, salt));
@@ -120,6 +125,7 @@ export class PersonalHistory {
       await history.load(saved);
       return history;
     }
+    if (!create) throw new Error("The history key backup is unavailable.");
     try {
       await history.rotate();
       return history;
@@ -204,7 +210,7 @@ export class PersonalHistory {
     const ciphertext = await seal(this.wrappingKey, this.context("backup", keys.length), keys);
     const saved = await request<Backup>(PersonalHistory.endpoint(this.account) + "/backup", "PUT", {
       expected_version: this.#version, salt: this.salt, ciphertext,
-    });
+    }, historyTimeout());
     await this.load(saved);
   }
 
@@ -220,14 +226,15 @@ export class PersonalHistory {
 
   async upload(entry: HistoryUpload): Promise<void> {
     const { message_id, ...payload } = entry;
-    await request(PersonalHistory.endpoint(this.account) + "/entries/" + message_id, "PUT", payload);
+    await request(PersonalHistory.endpoint(this.account) + "/entries/" + message_id, "PUT", payload, historyTimeout());
   }
 
   async restore(): Promise<void> {
     const idKey = this.#messageIdKey;
     if (!idKey) throw new Error("Unlock personal history first.");
     while (true) {
-      const page = await request<RemoteEntry[]>(PersonalHistory.endpoint(this.account) + "/entries?after=" + this.#cursor);
+      const page = await request<RemoteEntry[]>(PersonalHistory.endpoint(this.account) + "/entries?after=" + this.#cursor,
+        "GET", undefined, historyTimeout());
       for (const entry of page) {
         if (entry.key_version > this.#version) await this.refresh();
         const key = this.#importedKeys[entry.key_version - 1];

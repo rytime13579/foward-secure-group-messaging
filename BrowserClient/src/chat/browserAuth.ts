@@ -8,12 +8,34 @@ export interface BrowserSession {
   account_id?: string;
   device_id: string | null;
   device_challenge: string;
+  pending_login?: PendingLogin | null;
+}
+
+export interface PendingLogin {
+  request_id: string;
+  state: "pending" | "approved" | "denied" | "expired" | "unavailable";
+  root_label: string;
+  code: string | null;
+}
+
+export interface LoginRequest {
+  request_id: string;
+  browser_name: string | null;
+  os_name: string | null;
+  created_at: string;
+  history_recipient_key: string | null;
+}
+
+export interface HistoryEnvelope {
+  public_key: string;
+  ciphertext: string;
 }
 
 export interface BrowserDevice {
   device_id: string;
   revoked: boolean;
   group_approved: boolean;
+  is_root?: boolean;
   browser_name: string | null;
   os_name: string | null;
   label: string | null;
@@ -65,23 +87,57 @@ export function labelDevice(deviceId: string, label: string): Promise<BrowserDev
 }
 
 export async function approveGroupDevice(currentDeviceId: string, target: string): Promise<BrowserDevice> {
+  const proof = await signAsDevice(currentDeviceId, "6200 browser group approval v1\0", target);
+  return request("/api/browser/devices/" + encodeURIComponent(target) + "/group-approval", "PUT", { proof_b64: proof });
+}
+
+export async function designateRoot(currentDeviceId: string): Promise<BrowserDevice> {
+  const proof = await signAsDevice(currentDeviceId, "6200 browser root setup v1\0");
+  return request("/api/browser/root-device", "PUT", { proof_b64: proof });
+}
+
+export function listLoginRequests(signal?: AbortSignal): Promise<LoginRequest[]> {
+  return request("/api/browser/login-requests", "GET", undefined, signal);
+}
+
+export function cancelLogin(id: string): Promise<void> {
+  return request("/api/browser/pending-login/" + encodeURIComponent(id), "DELETE");
+}
+
+export async function decideLogin(currentDeviceId: string, item: LoginRequest, decision: "approve" | "deny",
+  code?: string, history?: HistoryEnvelope | "no_backup",
+): Promise<void> {
+  let context = item.request_id + decision + (code ?? "");
+  if (history !== undefined && item.history_recipient_key) {
+    context += "history\0" + item.history_recipient_key;
+    if (history !== "no_backup") context += history.public_key + history.ciphertext;
+  }
+  const proof = await signAsDevice(currentDeviceId, "6200 browser login decision v1\0", context);
+  return request("/api/browser/login-requests/" + encodeURIComponent(item.request_id) + "/decision", "PUT", {
+    decision, code, history, proof_b64: proof,
+  });
+}
+
+async function signAsDevice(currentDeviceId: string, label: string, suffix = ""): Promise<string> {
   const session = await getSession();
   if (session.device_id !== currentDeviceId) throw new BrowserAuthError(401, "This browser session has changed.");
   const { seed } = await updateLocalDevice(session.username, (current) => {
     if (current.offer?.deviceId !== currentDeviceId) throw new Error("This device identity is unavailable.");
     return current;
   });
+  return signChallenge(seed, session, label, suffix);
+}
+
+function signChallenge(seed: Uint8Array, session: BrowserSession, label: string, suffix = ""): string {
   const encoder = new TextEncoder();
-  const label = encoder.encode("6200 browser group approval v1\0");
+  const prefix = encoder.encode(label);
   const challenge = unbase64(session.device_challenge);
-  const device = encoder.encode(target);
-  const proof = new Uint8Array(label.length + challenge.length + device.length);
-  proof.set(label);
-  proof.set(challenge, label.length);
-  proof.set(device, label.length + challenge.length);
-  return request("/api/browser/devices/" + encodeURIComponent(target) + "/group-approval", "PUT", {
-    proof_b64: base64(ed25519.sign(proof, seed)),
-  });
+  const context = encoder.encode(suffix);
+  const proof = new Uint8Array(prefix.length + challenge.length + context.length);
+  proof.set(prefix);
+  proof.set(challenge, prefix.length);
+  proof.set(context, prefix.length + challenge.length);
+  return base64(ed25519.sign(proof, seed));
 }
 
 export function authenticate(mode: "signup" | "signin", username: string, password: string): Promise<BrowserSession> {
@@ -115,6 +171,15 @@ interface StoredPackage {
 interface LocalDevice {
   seed: Uint8Array;
   offer?: StoredPackage;
+  historyPair?: CryptoKeyPair;
+  historyRequestId?: string;
+  rootHistory?: ProtectedHistory | "no_backup";
+  loginHistory?: { requestId: string; credential: ProtectedHistory | "no_backup"; acknowledged: boolean };
+}
+
+export interface ProtectedHistory {
+  key: CryptoKey;
+  ciphertext: string;
 }
 
 function openDeviceStore(): Promise<IDBDatabase> {
@@ -126,11 +191,11 @@ function openDeviceStore(): Promise<IDBDatabase> {
   });
 }
 
-async function updateLocalDevice(username: string, update: (current: LocalDevice) => LocalDevice): Promise<LocalDevice> {
+export async function updateLocalDevice(username: string, update: (current: LocalDevice) => LocalDevice): Promise<LocalDevice> {
   const db = await openDeviceStore();
   try {
     return await new Promise((resolve, reject) => {
-      const transaction = db.transaction("devices", "readwrite");
+      const transaction = db.transaction("devices", "readwrite", { durability: "strict" });
       const store = transaction.objectStore("devices");
       const read = store.get(username);
       let updated: LocalDevice;
@@ -163,19 +228,35 @@ function storedOffer(deviceId: string, { publicPackage, privatePackage }: Genera
 }
 
 export async function enrollBrowser(session: BrowserSession): Promise<BrowserSession> {
-  const { username } = session;
-  const device = await updateLocalDevice(username, (current) => current);
-  const challenge = unbase64(session.device_challenge);
-  const label = new TextEncoder().encode("6200 browser device v1\0");
-  const proof = new Uint8Array(label.length + challenge.length);
-  proof.set(label);
-  proof.set(challenge, label.length);
-  const signer = createChatSecurity({ userId: username, displayName: username, signingPrivateKey: device.seed });
+  let local = await updateLocalDevice(session.username, (current) => current);
+  if (!session.device_id && !local.historyPair) {
+    const pair = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, false, ["deriveBits"]);
+    local = await updateLocalDevice(session.username, (current) => current.historyPair ? current : { ...current, historyPair: pair });
+  }
+  const { seed, historyPair } = local;
+  const recipient = !session.device_id && historyPair
+    ? base64(new Uint8Array(await crypto.subtle.exportKey("raw", historyPair.publicKey))) : undefined;
   const bound = await request<BrowserSession>("/api/browser/device", "POST", {
-    signing_public_key_b64: base64(signer.signingPublicKey),
-    proof_b64: base64(ed25519.sign(proof, device.seed)),
+    signing_public_key_b64: base64(ed25519.getPublicKey(seed)),
+    history_recipient_key: recipient,
+    proof_b64: signChallenge(seed, session, "6200 browser device v1\0", recipient),
   });
-  const deviceId = bound.device_id;
+  if (!bound.pending_login) await publishDevicePackage(bound);
+  return bound;
+}
+
+export async function exchangeLogin(session: BrowserSession, pending: PendingLogin): Promise<BrowserSession> {
+  const { seed } = await updateLocalDevice(session.username, (current) => ({ ...current, historyRequestId: pending.request_id }));
+  const bound = await request<BrowserSession>("/api/browser/pending-login/exchange", "POST", {
+    signing_public_key_b64: base64(ed25519.getPublicKey(seed)),
+    proof_b64: signChallenge(seed, session, "6200 browser login exchange v1\0", pending.request_id),
+  });
+  await publishDevicePackage(bound);
+  return bound;
+}
+
+async function publishDevicePackage(session: BrowserSession): Promise<void> {
+  const { username, device_id: deviceId } = session;
   if (!deviceId) throw new Error("The server did not bind this browser to a device.");
 
   const { offer } = await updateLocalDevice(username, (current) => {
@@ -191,5 +272,4 @@ export async function enrollBrowser(session: BrowserSession): Promise<BrowserSes
     init_public_key: base64(offer.initPublicKey), leaf_public_key: base64(offer.leafPublicKey),
     signing_public_key: base64(offer.signingPublicKey), signature: base64(offer.signature),
   });
-  return bound;
 }

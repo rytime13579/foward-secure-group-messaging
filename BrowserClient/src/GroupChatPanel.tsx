@@ -1,16 +1,18 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { GroupChat, GroupEpochPending } from "./chat/groupChat";
-import type { ChatView, Invitation } from "./chat/groupChat";
+import type { ChatView, HistoryView, Invitation } from "./chat/groupChat";
 import { BrowserAuthError, request } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
 import type { Person } from "./chat/people";
 import { CreateGroupDialog } from "./CreateGroupDialog";
+import { BrowserSignInRequests } from "./BrowserSignIn";
 import { GroupMembers } from "./GroupMembers";
 import { HistoryRestore } from "./HistoryRestore";
 import { Settings } from "./Settings";
 import { connectLiveUpdates } from "./chat/liveUpdates";
 import { conversationTimeline } from "./chat/conversationTimeline";
+import { receiveApprovedHistory } from "./chat/approvedHistory";
 import { getInvitationInbox, People, useRelationships } from "./People";
 
 type WorkspacePage = "Friends" | "Inbox" | "Settings" | "Chat";
@@ -24,6 +26,8 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
 }) {
   const [chat, setChat] = useState<GroupChat>();
   const [view, setView] = useState<ChatView>({ groups: [], invitations: [] });
+  const [history, setHistory] = useState<HistoryView>();
+  const [historyStatus, setHistoryStatus] = useState<{ text: string; failed?: true }>();
   const [selected, select] = useState("");
   const [destination, navigate] = useState<WorkspacePage>();
   const [inviteFailures, setInviteFailures] = useState(new Map<string, { friend: Person; message: string }[]>());
@@ -55,12 +59,57 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
 
   useEffect(() => {
     if (!chat || !deviceId) return;
+    const controller = new AbortController();
+    let timer: number | undefined;
+    const active = () => !controller.signal.aborted;
+    function restore() {
+      if (!chat || !deviceId) return;
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(5_000)]);
+      void receiveApprovedHistory(username, deviceId, signal, () => {
+        if (active()) setHistoryStatus({ text: "Syncing personal history…" });
+      }).then((result) => {
+        if (!active() || !result) return;
+        if (result === "no_backup") {
+          setHistoryStatus({ text: "No personal history backup" });
+          return;
+        }
+        chat.useRecoveredHistory(result);
+        setHistory({ version: result.version, messages: result.messages, error: "" });
+        setHistoryStatus({ text: "Personal history synced" });
+        void chat.syncHistory().then((next) => { if (active()) setHistory(next); });
+      }).catch((problem: unknown) => {
+        if (!active()) return;
+        if (problem instanceof BrowserAuthError && problem.status === 401) {
+          sessionEnded();
+          return;
+        }
+        if (problem instanceof TypeError || (problem instanceof DOMException && problem.name === "TimeoutError")
+          || (problem instanceof BrowserAuthError && (problem.status === 429 || problem.status >= 500))) {
+          setHistoryStatus({ text: "Personal history sync paused. Retrying…" });
+          timer = window.setTimeout(restore, 2_000);
+          return;
+        }
+        const reason = problem instanceof BrowserAuthError ? problem.message : "This browser could not unlock the approved backup.";
+        setHistoryStatus({ text: "Personal history sync failed. " + reason, failed: true });
+      });
+    }
+    restore();
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [chat, deviceId, username, sessionEnded]);
+
+  useEffect(() => {
+    if (!chat || !deviceId) return;
     let mounted = true;
     async function refresh() {
       if (!chat) return;
       try {
         const next = await chat.sync();
         if (mounted) setView(next);
+        const nextHistory = await chat.syncHistory();
+        if (mounted && nextHistory) setHistory(nextHistory);
       } catch {
         // The next reconnect or explicit sync retries durable work.
       }
@@ -81,8 +130,10 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
     if (!chat || retryAt === undefined) return;
     let mounted = true;
     const timer = window.setTimeout(() => {
-      void chat.sync().then((next) => {
+      void chat.sync().then(async (next) => {
         if (mounted) setView(next);
+        const nextHistory = await chat.syncHistory();
+        if (mounted && nextHistory) setHistory(nextHistory);
       }).catch((problem: unknown) => {
         if (mounted && problem instanceof BrowserAuthError && problem.status === 401) sessionEnded();
       });
@@ -112,6 +163,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
     try {
       await action(chat);
       setView(await chat.sync());
+      void chat.syncHistory().then((next) => { if (next) setHistory(next); });
       setPeopleUpdate((value) => value + 1);
       return true;
     } catch (problem) {
@@ -166,7 +218,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   const senderNames = identities?.groupId === groupId ? identities?.names : undefined;
   const eligibleFriends = relationships.data?.friends.filter((friend) =>
     groupId && friend.invitable_group_ids.includes(groupId)) ?? [];
-  const recovered = view.personalHistory?.messages;
+  const recovered = history?.messages;
   const timeline = useMemo(
     () => group && !group.waiting ? conversationTimeline(group, recovered) : [],
     [group, recovered],
@@ -269,6 +321,10 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
         <main className="workspace-content">
           {accountError && <p className="workspace-alert" role="alert">{accountError}</p>}
           {chatError && <p className="workspace-alert" role="alert">{chatError}</p>}
+          {deviceId && <BrowserSignInRequests account={username} deviceId={deviceId} update={peopleUpdate}
+            settings={page === "Settings"} />}
+          {historyStatus && <p className="workspace-alert" aria-label="Personal history sync"
+            role={historyStatus.failed ? "alert" : "status"}>{historyStatus.text}</p>}
           <People page={page === "Friends" || page === "Inbox" ? page : undefined}
             openInbox={() => navigate("Inbox")} groups={view.groups} relationships={relationships}
             invitations={invitations} chatBusy={!chat || busy}
@@ -279,13 +335,13 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
             <fieldset disabled={!chat || busy}>
               <section className="people-panel" aria-label="Personal history">
                 <h2>Personal history</h2>
-                {view.personalHistory ? (
+                {history ? (
                   <>
-                    <p>History key version {view.personalHistory.version}</p>
-                    {view.personalHistory.error && <p role="alert">{view.personalHistory.error}</p>}
+                    <p>History key version {history.version}</p>
+                    {history.error && <p role="alert">{history.error}</p>}
                     <button onClick={() => void perform((service) => service.rotateHistory())}>Rotate history key</button>
                     <ol aria-label="Saved messages">
-                      {view.personalHistory.messages.map((message) => (
+                      {history.messages.map((message) => (
                         <li key={message.group + "/" + message.id}>
                           <strong>{message.title}</strong>{" "}<span>{message.text}</span>
                         </li>
@@ -305,11 +361,11 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                   </form>
                 )}
               </section>
-              {chat && <HistoryRestore key={view.personalHistory ? "unlocked" : "locked"} account={username}
-                unlocked={Boolean(view.personalHistory)}
+              {chat && <HistoryRestore key={history ? "unlocked" : "locked"} account={username}
+                unlocked={Boolean(history)}
                 restore={async (secret) => {
                   await chat.recoverHistory(secret);
-                  setView(await chat.sync());
+                  setHistory(await chat.syncHistory());
                 }}
                 recoverySecret={() => chat.historyRecoverySecret()} />}
             </fieldset>

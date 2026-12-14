@@ -14,7 +14,7 @@ from Server.services import browser_presence
 from Server.services.groups import store_epoch
 
 from .client_account import ClientAccount
-from .test_browser_auth import ACCOUNT, ORIGIN, auth, bind, browser_settings as browser_settings
+from .test_browser_auth import ACCOUNT, ORIGIN, approve_signin, auth, bind, browser_settings as browser_settings
 from .test_user_directory_and_key_packages import auth as bearer, engine as engine, register_test_account
 
 
@@ -25,10 +25,11 @@ ROSTER = "/api/groups/roster-test/roster"
 def test_committed_roster_limits_metadata_and_presence_to_group_devices(engine: Engine) -> None:
     with (TestClient(app, base_url=ORIGIN) as owner, TestClient(app, base_url=ORIGIN) as member,
           TestClient(app, base_url=ORIGIN) as other_device, TestClient(app, base_url=ORIGIN) as legacy):
-        founder = bind(owner, Ed25519PrivateKey.generate(), auth(owner, "signup"))
+        root_key = Ed25519PrivateKey.generate()
+        founder = bind(owner, root_key, auth(owner, "signup"))
         member_account = ACCOUNT | {"username": "roster-peer"}
         peer = bind(member, Ed25519PrivateKey.generate(), auth(member, "signup", member_account))
-        sibling = bind(other_device, Ed25519PrivateKey.generate(), auth(other_device, "signin"))
+        sibling = approve_signin(owner, root_key, other_device, Ed25519PrivateKey.generate(), auth(other_device, "signin"))
         legacy_id = "legacy-peer"
         with Session(engine) as db:
             register_test_account(db, ClientAccount(legacy_id, "Legacy peer"))

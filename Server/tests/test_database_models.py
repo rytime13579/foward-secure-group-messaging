@@ -30,9 +30,14 @@ COLUMNS = {
     "browser_accounts": {"account_id": "UUID", "username": "TEXT", "password_salt": "BYTEA", "password_hash": "BYTEA",
                          "group_bootstrap": "BOOLEAN"},
     "browser_devices": {"device_id": "TEXT", "account_id": "UUID", "signing_public_key": "BYTEA",
-                        "revoked_at": "TIMESTAMP WITH TIME ZONE", "group_approved": "BOOLEAN", "browser_name": "TEXT", "os_name": "TEXT", "label": "TEXT"},
+                        "revoked_at": "TIMESTAMP WITH TIME ZONE", "group_approved": "BOOLEAN", "is_root": "BOOLEAN", "browser_name": "TEXT", "os_name": "TEXT", "label": "TEXT"},
     "browser_sessions": {"session_id": "UUID", "token_digest": "BYTEA", "account_id": "UUID",
-                         "device_id": "TEXT", "expires_at": "TIMESTAMP WITH TIME ZONE"},
+                         "device_id": "TEXT", "expires_at": "TIMESTAMP WITH TIME ZONE", "signup_bootstrap": "BOOLEAN"},
+    "browser_login_requests": {"request_id": "UUID", "session_id": "UUID", "signing_public_key": "BYTEA",
+                               "code_digest": "BYTEA", "state": "TEXT", "attempts": "INTEGER",
+                               "created_at": "TIMESTAMP WITH TIME ZONE", "expires_at": "TIMESTAMP WITH TIME ZONE",
+                               "browser_name": "TEXT", "os_name": "TEXT", "history_recipient_key": "BYTEA",
+                               "history_sender_key": "BYTEA", "history_ciphertext": "BYTEA"},
     "browser_live_connections": {"connection_id": "UUID", "device_id": "TEXT", "session_id": "UUID",
                                  "token_digest": "BYTEA", "connected_at": "TIMESTAMP WITH TIME ZONE",
                                  "expires_at": "TIMESTAMP WITH TIME ZONE"},
@@ -116,6 +121,7 @@ NULLABLE = {
     "history_pairings": {"approver_session", "response_key", "ciphertext"},
     "browser_devices": {"revoked_at", "browser_name", "os_name", "label"},
     "browser_sessions": {"device_id"},
+    "browser_login_requests": {"browser_name", "os_name", "history_recipient_key", "history_sender_key", "history_ciphertext"},
     "epoch_rotation_turns": {"connected_at"},
     "messages": {"payload_digest"},
     "membership_deliveries": {"invitation_id", "payload_digest", "device_join_request_id"},
@@ -136,6 +142,7 @@ PRIMARY_KEYS = {
     "browser_accounts": ("account_id",),
     "browser_devices": ("device_id",),
     "browser_sessions": ("session_id",),
+    "browser_login_requests": ("request_id",),
     "browser_live_connections": ("connection_id",),
     "epoch_rotation_turns": ("group_id", "epoch"),
     "users": ("user_id",),
@@ -177,6 +184,7 @@ FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
         (("account_id", "browser_accounts.account_id"),),
         (("account_id", "browser_devices.account_id"), ("device_id", "browser_devices.device_id")),
     },
+    "browser_login_requests": {(("session_id", "browser_sessions.session_id"),)},
     "browser_live_connections": {
         (("device_id", "browser_devices.device_id"),), (("session_id", "browser_sessions.session_id"),),
     },
@@ -235,6 +243,7 @@ def test_all_models_use_shared_metadata() -> None:
         models.BrowserAccount,
         models.BrowserDevice,
         models.BrowserLiveConnection,
+        models.BrowserLoginRequest,
         models.BrowserSession,
         models.HistoryBackup,
         models.HistoryEntry,
@@ -263,7 +272,7 @@ def test_required_columns_and_postgresql_types(name: str) -> None:
     assert set(table.columns.keys()) == set(COLUMNS[name])
 
     python_types = {
-        "TEXT": str, "BYTEA": bytes, "BIGINT": int, "UUID": UUID,
+        "TEXT": str, "BYTEA": bytes, "BIGINT": int, "INTEGER": int, "UUID": UUID,
         "TIMESTAMP WITH TIME ZONE": datetime, "BOOLEAN": bool,
     }
     for column_name, sql_type in COLUMNS[name].items():

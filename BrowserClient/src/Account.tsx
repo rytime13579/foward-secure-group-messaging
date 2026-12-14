@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { GroupChatPanel } from "./GroupChatPanel";
+import { PendingSignIn } from "./BrowserSignIn";
 import {
   authenticate, BrowserAuthError, enrollBrowser, getSession, renewSession, signOut,
 } from "./chat/browserAuth";
@@ -24,15 +25,33 @@ export function Account({ securityAvailable }: { securityAvailable: boolean }) {
   }
 
   async function enter(current: BrowserSession) {
-    const bound = await enrollBrowser(current);
-    setSession(bound);
+    setSession(current.pending_login ? current : await enrollBrowser(current));
   }
 
   useEffect(() => {
     if (!securityAvailable) return;
-    void getSession().then(enter).catch((problem: unknown) => {
-      if (!(problem instanceof BrowserAuthError && problem.status === 401)) handleError(problem);
-    }).finally(() => setBusy(false));
+    let active = true;
+    let timer: number | undefined;
+    async function resume() {
+      try {
+        const current = await getSession();
+        const bound = current.pending_login ? current : await enrollBrowser(current);
+        if (active) setSession(bound);
+      } catch (problem) {
+        if (!active) return;
+        if (problem instanceof TypeError || (problem instanceof BrowserAuthError && problem.status >= 500)) {
+          timer = window.setTimeout(() => void resume(), 2_000);
+          return;
+        }
+        if (!(problem instanceof BrowserAuthError && problem.status === 401)) handleError(problem);
+      }
+      if (active) setBusy(false);
+    }
+    void resume();
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
   }, [securityAvailable]);
 
   async function perform(action: () => Promise<void>) {
@@ -63,6 +82,10 @@ export function Account({ securityAvailable }: { securityAvailable: boolean }) {
       await signOut();
       clearSession();
     });
+  }
+
+  if (session?.pending_login) {
+    return <PendingSignIn initial={session.pending_login} onFinished={setSession} onCancel={clearSession} />;
   }
 
   if (session) {

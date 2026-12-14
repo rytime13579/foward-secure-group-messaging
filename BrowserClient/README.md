@@ -8,7 +8,13 @@ Start the [HTTPS Compose stack](../README.md#start-the-https-stack) and open its
 
 For frontend development, install locked dependencies with `npm ci` and use `npm run dev` from this directory. Set `BROWSER_CLIENT_API_URL` to a separately started development FastAPI server. The Vite proxy forwards the API and both WebSockets. Configure FastAPI's browser origin as `http://127.0.0.1:5173` for this loopback workflow.
 
-Use a separate browser profile to enroll a second device for the same account. Signing out clears the session and preserves the local device key for the next sign-in. Revocation blocks the device's sessions and releases its archive retention obligations. In a new group, any remaining active device can publish a signed Remove Commit for the revoked device during sync, including when the revoked device created the group.
+The browser that completes registration becomes the account's root device. For an existing account, open **Settings → Manage devices** on an approved browser and select **Set this browser as root device**. Previously enrolled browsers can keep signing in. A new browser must wait until the account has an active root device. Revoking the root device blocks sign-ins from new browsers.
+
+On the root browser, set up automatic history transfer in **Settings**. If the account has a backup, unlock it with the history passphrase. The root browser protects the resulting credential with a non-extractable browser key in IndexedDB so it can use the credential after restarting. If you enable history later on an account that had no backup, unlock the new backup on the root browser before the next approval.
+
+When signing in from a new browser profile, enter its six-digit code on the root browser and choose **Approve sign-in**. This authorizes group enrollment and transfer of the encrypted personal history backup. The new browser starts both automatically. An eligible group member completes each join, and the group displays **Joining…** until the browser verifies and applies its Welcome. History sync has its own status and reports when there is no backup. You can deny a request from the root browser or cancel it on the requesting browser. Requests and unreceived history transfers expire within five minutes.
+
+Signing out clears the session and preserves the local device key for the next sign-in. Revocation blocks the device's sessions and releases its archive retention obligations. In a new group, any remaining active device can publish a signed Remove Commit for the revoked device during sync, including when the revoked device created the group.
 
 Create a group, choose an account, and select **Invite account**. An enrolled browser on that account can accept the invitation. Acceptance binds the invitation to that browser and its signed key package. The inviting device can then sync and select **Enroll device**. The accepting browser verifies the Welcome against the inviting device's signing key.
 
@@ -53,9 +59,10 @@ See the [desktop recovery guide](CUTOVER.md) for accessing data saved by the old
 ## Personal history
 
 Open **Personal history** and enter a separate, strong history passphrase. The
-first unlock creates an encrypted key backup. Use the same passphrase on
-another enrolled browser to restore your saved messages. After a page reload
-or sign-out, enter the passphrase again to resume history sync.
+first unlock creates an encrypted key backup. Use the same passphrase for
+an explicit restore on an enrolled browser. A browser that restored history
+through sign-in approval can resume history sync after reload using its
+locally protected credential.
 
 The browser keeps a pending personal copy with each confirmed local message
 and encrypts it before uploading. Messages collected while history is locked

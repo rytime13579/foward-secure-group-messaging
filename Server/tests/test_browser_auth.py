@@ -17,7 +17,7 @@ from SecurityPY.membership_wire import decode_welcome, encode_commit, encode_wel
 from Server.core import dependencies
 from Server.core.config import get_settings
 from Server.main import app
-from Server.models import BrowserAccount, BrowserDevice, BrowserSession, DeviceJoinRequest, EpochMember, Friendship, GroupAccountMember, GroupInvitation, KeyPackage
+from Server.models import BrowserAccount, BrowserDevice, BrowserSession, DeviceJoinRequest, EpochMember, Friendship, GroupAccountMember, GroupInvitation, KeyPackage, User
 from Server.models.api_credential import digest_api_token
 from Server.routes import browser_auth as routes
 from Server.routes.registrations import PeerRateLimit
@@ -80,6 +80,62 @@ def bind(c: TestClient, key: Ed25519PrivateKey, session: BrowserSessionView) -> 
     return device_id
 
 
+def read_session(client: TestClient) -> BrowserSessionView:
+    response = client.get("/api/browser/session")
+    assert response.status_code == 200, response.text
+    return BrowserSessionView.model_validate_json(response.content)
+
+
+def start_login(client: TestClient, key: Ed25519PrivateKey, session: BrowserSessionView) -> BrowserSessionView:
+    response = client.post("/api/browser/device", headers=HEADERS, json=proof(key, session))
+    assert response.status_code == 200, response.text
+    pending = BrowserSessionView.model_validate_json(response.content)
+    assert pending.device_id is None and pending.pending_login is not None
+    return pending
+
+
+def decide_login(client: TestClient, key: Ed25519PrivateKey, pending: BrowserSessionView,
+                 decision: str, code: str | None = None, *, session: BrowserSessionView | None = None) -> int:
+    assert pending.pending_login is not None
+    request_id = str(pending.pending_login.request_id)
+    challenge = decode_binary((session or read_session(client)).device_challenge)
+    message = b"6200 browser login decision v1\x00" + challenge + (request_id + decision + (code or "")).encode()
+    return client.put(f"/api/browser/login-requests/{request_id}/decision", headers=HEADERS, json={
+        "decision": decision, "code": code, "proof_b64": encode_binary(key.sign(message)),
+    }).status_code
+
+
+def exchange_proof(key: Ed25519PrivateKey, pending: BrowserSessionView) -> dict[str, str]:
+    assert pending.pending_login is not None
+    message = (b"6200 browser login exchange v1\x00" + decode_binary(pending.device_challenge)
+               + str(pending.pending_login.request_id).encode())
+    return {"signing_public_key_b64": encode_binary(key.public_key().public_bytes_raw()),
+            "proof_b64": encode_binary(key.sign(message))}
+
+
+def approve_signin(root: TestClient, root_key: Ed25519PrivateKey, client: TestClient,
+                   key: Ed25519PrivateKey, session: BrowserSessionView) -> str:
+    pending = start_login(client, key, session)
+    assert pending.pending_login is not None and pending.pending_login.code is not None
+    assert decide_login(root, root_key, pending, "approve", pending.pending_login.code) == 204
+    response = client.post("/api/browser/pending-login/exchange", headers=HEADERS, json=exchange_proof(key, pending))
+    assert response.status_code == 200, response.text
+    device_id = BrowserSessionView.model_validate_json(response.content).device_id
+    assert device_id is not None
+    return device_id
+
+
+def bind_legacy_device(engine: Engine, client: TestClient, key: Ed25519PrivateKey, session: BrowserSessionView) -> str:
+    """Set up a device enrolled before the root gate that still needs legacy group approval."""
+    device_id = "browser-" + uuid4().hex
+    public_key = key.public_key().public_bytes_raw()
+    with Session(engine) as db, db.begin():
+        db.add(User(user_id=device_id, display_name=session.username, signing_public_key=public_key, websocket_url=""))
+        db.flush()
+        db.add(BrowserDevice(device_id=device_id, account_id=session.account_id, signing_public_key=public_key))
+    return bind(client, key, session)
+
+
 def test_csrf_and_credentials_are_not_exposed(engine: Engine) -> None:
     with TestClient(app, base_url=ORIGIN) as c:
         for headers in ({}, {"Origin": ORIGIN}, HEADERS | {"Origin": "https://other.test"}):
@@ -123,7 +179,7 @@ def test_device_proof_and_session_lifecycle(engine: Engine) -> None:
         false_proof = proof(another, candidate) | {"signing_public_key_b64": proof(key, candidate)["signing_public_key_b64"]}
         assert second.post("/api/browser/device", headers=HEADERS, json=false_proof).status_code == 403
         assert second.get("/api/users").status_code == 401
-        other_id = bind(second, another, candidate)
+        other_id = approve_signin(first, key, second, another, candidate)
         assert other_id != device_id
         with Session(engine) as db:
             assert db.get_one(BrowserDevice, device_id).account_id == db.get_one(BrowserDevice, other_id).account_id
@@ -185,10 +241,11 @@ def test_device_names_can_be_missing_or_updated_without_changing_identity() -> N
         device_id = bind(current, key, auth(current, "signup"))
         path = f"{devices}/{device_id}"
         row = BrowserDeviceView.model_validate(current.get(devices).json()[0])
-        assert row == BrowserDeviceView(device_id=device_id, revoked=False, group_approved=True, browser_name=None, os_name=None, label=None)
+        assert row == BrowserDeviceView(device_id=device_id, revoked=False, group_approved=True, is_root=True,
+                                        browser_name=None, os_name=None, label=None)
         pending = auth(other, "signin")
         assert other.patch(path, headers=HEADERS, json={"label": "Too soon"}).status_code == 403
-        other_id = bind(other, Ed25519PrivateKey.generate(), pending)
+        other_id = approve_signin(current, key, other, Ed25519PrivateKey.generate(), pending)
         assert other_id != device_id
         assert current.put(f"{devices}/{other_id}/group-approval", headers=HEADERS,
                            json=approval_proof(current, key, other_id)).status_code == 200
@@ -209,7 +266,8 @@ def test_device_names_can_be_missing_or_updated_without_changing_identity() -> N
         removed_label = current.patch(path, headers=HEADERS, json={"label": " "})
         assert removed_label.status_code == 200
         assert BrowserDeviceView.model_validate_json(removed_label.content) == BrowserDeviceView(
-            device_id=device_id, revoked=False, group_approved=True, browser_name="Chrome", os_name="Android", label=None,
+            device_id=device_id, revoked=False, group_approved=True, is_root=True,
+            browser_name="Chrome", os_name="Android", label=None,
         )
         assert other.delete(path, headers=HEADERS).status_code == 204
         assert other.patch(path, headers=HEADERS, json={"label": "Revoked device"}).status_code == 404
@@ -229,8 +287,8 @@ def test_account_invitation_acceptance_binds_one_browser(engine: Engine) -> None
         assert second_session.account_id == first_session.account_id
         clients = (first, second)
         keys = [Ed25519PrivateKey.generate() for _ in clients]
-        device_ids = [bind(client, key, session) for client, key, session in
-                      zip(clients, keys, (first_session, second_session), strict=True)]
+        device_ids = [bind(first, keys[0], first_session),
+                      approve_signin(first, keys[0], second, keys[1], second_session)]
         accounts = issuer.get("/api/browser/accounts")
         assert accounts.status_code == 200
         assert accounts.json() == [
@@ -309,8 +367,8 @@ def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine:
         owner_session = auth(first, "signup")
         alice = bind(first, keys[0], owner_session)
         sibling_session = auth(second, "signin")
-        assert second.get("/api/groups").json() == []
-        bob = bind(second, keys[1], sibling_session)
+        assert second.get("/api/groups").status_code == 403
+        bob = bind_legacy_device(engine, second, keys[1], sibling_session)
         approval_path = f"/api/browser/devices/{bob}/group-approval"
         assert second.put(approval_path, headers=HEADERS,
                           json=approval_proof(second, keys[1], bob)).status_code == 403
@@ -342,7 +400,7 @@ def test_same_account_devices_have_distinct_packages_leaves_and_delivery(engine:
         assert second.get("/api/groups").json() == [listing | {"participation": "approval_required"}]
         with TestClient(app, base_url=ORIGIN) as unbound:
             _ = auth(unbound, "signin")
-            assert unbound.get("/api/groups").json() == [listing | {"participation": "device_required"}]
+            assert unbound.get("/api/groups").status_code == 403
         assert second.get(group + "/roster").status_code == 403
         assert second.get(group + "/epochs/0/messages").status_code == 403
         assert second.post(group + "/device-joins", headers=HEADERS, json=bob_public.model_dump(mode="json")).status_code == 403

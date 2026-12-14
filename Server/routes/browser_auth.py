@@ -1,5 +1,6 @@
 from collections.abc import Callable, Coroutine
 from typing import Annotated, override
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
@@ -11,7 +12,8 @@ from ..core.config import get_settings
 from ..core.dependencies import browser_cookie
 from ..models import BrowserAccount, BrowserDevice
 from ..schemas.browser_identity import (
-    BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials, DeviceLabelUpdate, DeviceProof, GroupApprovalProof,
+    ApprovedLoginHistory, BrowserAccountView, BrowserDeviceView, BrowserSessionView, Credentials,
+    DeviceEnrollmentProof, DeviceLabelUpdate, DeviceProof, GroupApprovalProof, LoginDecision, LoginRequestView,
 )
 from ..services import browser_auth
 from ..services.delivery_retention import lock_revocation
@@ -57,8 +59,9 @@ class BrowserRoute(APIRoute):
 router = APIRouter(prefix="/browser", tags=["Browser"], route_class=BrowserRoute)
 
 
-def _set_cookie(response: Response, token: str) -> None:
-    response.set_cookie(browser_auth.COOKIE, token, max_age=get_settings().browser_session_seconds,
+def _set_cookie(response: Response, token: str, *, unbound: bool = False) -> None:
+    lifetime = browser_auth.PREFLIGHT_SECONDS if unbound else get_settings().browser_session_seconds
+    response.set_cookie(browser_auth.COOKIE, token, max_age=lifetime,
                         secure=True, httponly=True, samesite="strict")
 
 
@@ -69,33 +72,103 @@ def _clear_cookie(response: Response) -> None:
 @router.post("/signup", status_code=201)
 def signup(data: Credentials, db: Database, request: Request, response: Response) -> BrowserSessionView:
     result, token = browser_auth.create_session(db, data, request.cookies.get(browser_auth.COOKIE), register=True)
-    _set_cookie(response, token)
+    _set_cookie(response, token, unbound=True)
     return result
 
 
 @router.post("/signin")
 def signin(data: Credentials, db: Database, request: Request, response: Response) -> BrowserSessionView:
     result, token = browser_auth.create_session(db, data, request.cookies.get(browser_auth.COOKIE), register=False)
-    _set_cookie(response, token)
+    _set_cookie(response, token, unbound=True)
     return result
 
 
 @router.get("/session")
 def session_view(db: Database, token: Cookie) -> BrowserSessionView:
     with db.begin():
-        session = browser_auth.require_session(db, token)
-        return browser_auth.view(session, db.get_one(BrowserAccount, session.account_id).username)
+        session = browser_auth.require_session(db, token, allow_unbound=True)
+        assert token is not None
+        return browser_auth.session_view(db, session, token)
 
 
 @router.post("/device")
-def bind_device(proof: DeviceProof, db: Database, token: Cookie, request: Request, response: Response) -> BrowserSessionView:
+def bind_device(proof: DeviceEnrollmentProof, db: Database, token: Cookie, request: Request,
+                response: Response) -> BrowserSessionView:
     with db.begin():
         lock_revocation(db)
-        session = browser_auth.require_session(db, token, lock=True)
-        result, replacement = browser_auth.enroll(db, session, proof, request.headers.get("User-Agent", ""))
+        session = browser_auth.require_session(db, token, lock=True, allow_unbound=True)
+        assert token is not None
+        result, replacement = browser_auth.enroll(db, session, token, proof, request.headers.get("User-Agent", ""))
     if replacement is not None:
         _set_cookie(response, replacement)
     return result
+
+
+@router.put("/root-device")
+def designate_root(proof: GroupApprovalProof, db: Database, token: Cookie) -> BrowserDeviceView:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token, lock=True)
+        return device_view(browser_auth.designate_root(db, session, proof))
+
+
+@router.get("/login-requests")
+def login_requests(db: Database, token: Cookie) -> list[LoginRequestView]:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token)
+        return browser_auth.list_login_requests(db, session)
+
+
+@router.put("/login-requests/{request_id}/decision", status_code=204)
+def decide_login(request_id: UUID, data: LoginDecision, db: Database, token: Cookie) -> Response:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token, lock=True)
+        result = browser_auth.decide_login(db, session, request_id, data)
+    if result == 422:
+        raise HTTPException(422, "The sign-in code did not match")
+    if result == 429:
+        raise HTTPException(429, "Too many incorrect codes. The sign-in was denied.")
+    return Response(status_code=204)
+
+
+@router.post("/pending-login/exchange")
+def exchange_login(proof: DeviceProof, db: Database, token: Cookie, response: Response) -> BrowserSessionView:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token, lock=True, allow_unbound=True)
+        result, replacement = browser_auth.exchange_login(db, session, proof)
+    _set_cookie(response, replacement)
+    return result
+
+
+@router.get("/login-history", responses={401: {}, 403: {}, 410: {}})
+def login_history(db: Database, token: Cookie) -> ApprovedLoginHistory | None:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token)
+        return browser_auth.login_history(db, session)
+
+
+@router.put("/login-history/{request_id}/ack", status_code=204, responses={401: {}, 403: {}, 404: {}, 410: {}})
+def acknowledge_login_history(request_id: UUID, db: Database, token: Cookie) -> Response:
+    with db.begin():
+        lock_revocation(db)
+        session = browser_auth.require_session(db, token, lock=True)
+        browser_auth.acknowledge_login_history(db, session, request_id)
+    return Response(status_code=204)
+
+
+@router.delete("/pending-login/{request_id}", status_code=204)
+def cancel_login(request_id: UUID, db: Database, token: Cookie) -> Response:
+    with db.begin():
+        session = browser_auth.require_session(db, token, lock=True, allow_unbound=True)
+        assert token is not None
+        browser_auth.cancel_login(db, session, token, request_id)
+    response = Response(status_code=204)
+    _clear_cookie(response)
+    return response
 
 
 @router.post("/session/renew")

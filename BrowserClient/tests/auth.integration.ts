@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto";
-import { ed25519 } from "@noble/curves/ed25519.js";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import type { BrowserContext, Page } from "@playwright/test";
 
 const cookieName = "__Host-chat-session";
 const password = "test-only long passphrase";
 
-async function authenticate(page: Page, username: string, register = false) {
+async function submitCredentials(page: Page, username: string, register = false) {
   await page.goto("/");
   if (register) await page.getByRole("button", { name: "Create account" }).click();
   await page.getByLabel("Username").fill(username);
@@ -24,6 +26,33 @@ async function authenticate(page: Page, username: string, register = false) {
     await new Promise<void>((resolve) => setTimeout(resolve, delay));
     await submit.click();
   }
+}
+
+async function approveSignIn(root: Page, requester: Page, passphrase?: string) {
+  const prompt = root.getByRole("region", { name: "Browser sign-in requests" });
+  const code = requester.getByText("Sign-in code", { exact: false }).locator("strong");
+  await expect(code).toHaveText(/^[0-9]{6}$/);
+  const approve = prompt.getByRole("button", { name: "Approve sign-in" });
+  const setup = prompt.getByRole("button", { name: "Enable automatic history transfer" });
+  await expect(approve.and(root.locator(":enabled")).or(setup)).toBeVisible();
+  if (await setup.isVisible()) {
+    if (passphrase) await prompt.getByLabel("History backup passphrase").fill(passphrase);
+    await setup.click();
+  }
+  await prompt.getByLabel("Sign-in code").fill(await code.innerText());
+  await approve.click();
+}
+
+async function authenticate(page: Page, username: string, register = false, root?: Page) {
+  await submitCredentials(page, username, register);
+  if (root) {
+    await keepSession(root, username);
+    await approveSignIn(root, page);
+  }
+  return signedInDevice(page, username);
+}
+
+async function signedInDevice(page: Page, username: string) {
   await expect(profile(page)).toContainText(username);
   const session = await page.request.get("/api/browser/session");
   expect(session.ok()).toBe(true);
@@ -70,6 +99,112 @@ async function createGroup(page: Page, name: string) {
   await dialog.getByRole("button", { name: "Create", exact: true }).click();
 }
 
+async function pauseDeviceJoins(page: Page) {
+  await page.route("**/api/groups/*/device-joins", (route) =>
+    route.request().method() === "POST" ? route.fulfill({ status: 503 }) : route.continue());
+}
+
+test("root device reviews browser sign-ins live and can deny or require the matching code", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const rootContext = await browser.newContext({ baseURL });
+  const newContext = await browser.newContext({ baseURL, userAgent: "Mozilla/5.0 (Android) Firefox/132.0" });
+  const username = "root-device-browser";
+  try {
+    const root = await rootContext.newPage();
+    const requester = await newContext.newPage();
+    const connected = firstLiveSync(root);
+    const rootId = await authenticate(root, username, true);
+    await connected;
+    await openSettings(root, "Manage devices");
+    const device = deviceRow(root, rootId);
+    await expect(device).toContainText("Root device");
+    await device.getByRole("button", { name: "Add label" }).click();
+    await device.getByLabel("Device label").fill("Desk browser");
+    await device.getByRole("button", { name: "Save label" }).click();
+    await expect(device).toContainText("Desk browser");
+
+    const prompt = root.getByRole("region", { name: "Browser sign-in requests" });
+    const code = requester.getByText("Sign-in code", { exact: false }).locator("strong");
+    await submitCredentials(requester, username);
+    await keepSession(root, username);
+    await expect(requester.getByRole("heading", { name: "Check Desk browser" })).toBeVisible();
+    await expect(code).toHaveText(/^[0-9]{6}$/);
+    await expect(prompt).toContainText("Firefox on Android");
+    await expect(prompt.locator("time")).toHaveAttribute("datetime", /T/);
+    await expect(prompt).toContainText("authorizes it to join your groups");
+    await expect(prompt).toContainText("authorizes transfer of your encrypted personal history backup");
+    await expect(profile(requester)).toHaveCount(0);
+    expect((await requester.request.get("/api/browser/login-requests")).status()).toBe(403);
+    const originalCode = await code.innerText();
+    await requester.reload();
+    await expect(code).toHaveText(originalCode);
+    await prompt.getByRole("button", { name: "Enable automatic history transfer" }).click();
+    await prompt.getByLabel("Sign-in code").fill(originalCode === "000000" ? "000001" : "000000");
+    await prompt.getByRole("button", { name: "Approve sign-in" }).click();
+    await expect(prompt.getByRole("alert")).toHaveText("The sign-in code did not match");
+    await prompt.getByLabel("Sign-in code").clear();
+    await prompt.getByRole("button", { name: "Deny sign-in" }).click();
+    await expect(requester.getByRole("status")).toHaveText("Sign-in denied.");
+    expect((await requester.request.get("/api/browser/login-history")).status()).toBe(403);
+    await expect(code).toHaveCount(0);
+    await requester.getByRole("button", { name: "Back to sign-in" }).click();
+
+    await submitCredentials(requester, username);
+    await keepSession(root, username);
+    await expect(prompt.getByRole("button", { name: "Approve sign-in" })).toBeVisible();
+    await requester.getByRole("button", { name: "Cancel sign-in" }).click();
+    await expect(prompt).toHaveCount(0);
+
+    const newId = await authenticate(requester, username, false, root);
+    expect(newId).not.toBe(rootId);
+    await expect(requester.getByLabel("Personal history sync")).toHaveText("No personal history backup");
+    await requester.reload();
+    await expect(requester.getByLabel("Personal history sync")).toHaveText("No personal history backup");
+    await openSettings(requester, "Manage devices");
+    await expect(deviceRow(requester, newId)).toContainText("Approved for groups");
+    await expect(requester.getByRole("button", { name: "Set this browser as root device" })).toHaveCount(0);
+  } finally {
+    await Promise.all([rootContext.close(), newContext.close()]);
+  }
+});
+
+test("a migrated approved browser can set up the first root device", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const rootContext = await browser.newContext({ baseURL });
+  const newContext = await browser.newContext({ baseURL });
+  const username = "migrated-root-browser";
+  try {
+    const trusted = await rootContext.newPage();
+    const requester = await newContext.newPage();
+    await trusted.goto("/");
+    await trusted.evaluate(async (account) => {
+      await new Promise<void>((resolve, reject) => {
+        const open = indexedDB.open("group-chat-browser", 1);
+        open.onupgradeneeded = () => { open.result.createObjectStore("devices"); };
+        open.onerror = () => reject(open.error);
+        open.onsuccess = () => {
+          const transaction = open.result.transaction("devices", "readwrite");
+          transaction.objectStore("devices").put({ seed: Uint8Array.from({ length: 32 }, (_, i) => i) }, account);
+          transaction.oncomplete = () => { open.result.close(); resolve(); };
+          transaction.onabort = () => { open.result.close(); reject(transaction.error); };
+        };
+      });
+    }, username);
+    const trustedId = await authenticate(trusted, username);
+    expect(trustedId).toBe("browser-" + "9".repeat(32));
+    await submitCredentials(requester, username);
+    await expect(requester.getByRole("alert")).toContainText("already approved browser");
+    await expect(profile(requester)).toHaveCount(0);
+    await openSettings(trusted, "Manage devices");
+    await trusted.getByRole("button", { name: "Set this browser as root device" }).click();
+    await expect(deviceRow(trusted, trustedId)).toContainText("Root device");
+    await newContext.clearCookies();
+    expect(await authenticate(requester, username, false, trusted)).not.toBe(trustedId);
+  } finally {
+    await Promise.all([rootContext.close(), newContext.close()]);
+  }
+});
+
 test("profiles share an account and keep separate identities across reload, renewal and revocation", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser authentication test URL.");
   const firstContext = await browser.newContext({ baseURL });
@@ -78,7 +213,7 @@ test("profiles share an account and keep separate identities across reload, rene
     const first = await firstContext.newPage();
     const second = await secondContext.newPage();
     const one = await authenticate(first, "shared-account", true);
-    const two = await authenticate(second, "shared-account");
+    const two = await authenticate(second, "shared-account", false, first);
     expect(two).not.toBe(one);
     await openSettings(first, "Manage devices");
     await openSettings(second, "Manage devices");
@@ -203,12 +338,10 @@ test("Friends and Inbox share live requests, invitation eligibility, and presenc
     const other = await otherContext.newPage();
     await authenticate(sender, "people-sender", true);
     const recipientDevice = await authenticate(recipient, "people-recipient", true);
-    const otherDevice = await authenticate(other, "people-recipient");
+    const otherDevice = await authenticate(other, "people-recipient", false, recipient);
     expect(otherDevice).not.toBe(recipientDevice);
-    await approveBrowser(recipient, otherDevice);
     // Let the invitation's original recipient observe the group before this device enrolls.
-    await recipient.route("**/api/groups/*/device-joins", (route) =>
-      route.request().method() === "POST" ? route.fulfill({ status: 503, json: {} }) : route.continue());
+    await pauseDeviceJoins(recipient);
 
     const views = (page: Page) => page.getByRole("group", { name: "Friends views" });
     const inboxButton = (page: Page) => page.getByRole("navigation", { name: "Workspace" })
@@ -677,27 +810,10 @@ function deviceRow(page: Page, deviceId: string) {
   return page.getByRole("region", { name: "Devices" }).getByRole("listitem").filter({ hasText: deviceId });
 }
 
-async function approveBrowser(page: Page, target: string) {
-  await openSettings(page, "Manage devices");
-  const device = deviceRow(page, target);
-  await device.getByRole("button", { name: "Approve for groups" }).click();
-  await expect(device.getByText("Approved for groups", { exact: true })).toBeVisible();
-}
-
-async function ownApprovalProof(page: Page, identity: BrowserIdentity) {
-  const { seed } = await storedRecord(page, "group-chat-browser", "devices", identity.username) as { seed: Uint8Array };
-  const message = Buffer.concat([
-    Buffer.from("6200 browser group approval v1\0"), Buffer.from(identity.device_challenge, "base64"),
-    Buffer.from(identity.device_id),
-  ]);
-  return Buffer.from(ed25519.sign(message, seed)).toString("base64");
-}
-
 async function joinPair(founder: Page, member: Page, name: string) {
   await createGroup(founder, name);
   const [owner, joining] = await Promise.all([browserIdentity(founder), browserIdentity(member)]);
   if (owner.account_id === joining.account_id) {
-    await approveBrowser(founder, joining.device_id);
     // The rotation-boundary test intentionally disconnects this browser's live updates.
     await sync(member);
   } else {
@@ -844,7 +960,7 @@ test("a ready member waits for the longest-connected browser, then rotates when 
     await authenticate(creator, "lagged-rotation", true);
     await creatorLive;
     const memberLive = firstLiveSync(member);
-    const memberId = await authenticate(member, "lagged-rotation");
+    const memberId = await authenticate(member, "lagged-rotation", false, creator);
     await memberLive;
     await joinPair(creator, member, "Lagged rotation");
     const groupId = await activeGroupId(creator);
@@ -894,7 +1010,7 @@ for (const winner of ["rotation", "removal"] as const) {
       await authenticate(creator, account, true);
       await creatorLive;
       const memberLive = firstLiveSync(member);
-      await authenticate(member, winner === "removal" ? account + "-peer" : account, winner === "removal");
+      await authenticate(member, winner === "removal" ? account + "-peer" : account, winner === "removal", winner === "rotation" ? creator : undefined);
       await memberLive;
       if (winner === "removal") await keepSession(creator, account);
       await joinPair(creator, member, `Race with ${winner}`);
@@ -948,7 +1064,7 @@ test("the first device back after everyone signs out drains seven messages and s
     const creator = await creatorContext.newPage();
     const member = await memberContext.newPage();
     await authenticate(creator, "offline-seven", true);
-    const memberId = await authenticate(member, "offline-seven");
+    const memberId = await authenticate(member, "offline-seven", false, creator);
     await joinPair(creator, member, "Full offline epoch");
     const group = "/api/groups/" + await activeGroupId(creator);
     await openPage(member, "Settings");
@@ -992,7 +1108,9 @@ test("a queued invitation survives reload and a different reconnecting member co
     const memberId = await authenticate(member, "equal-member", true);
     await memberConnected;
     const newcomerId = await authenticate(newcomer, "equal-newcomer", true);
-    expect(await authenticate(sibling, "equal-newcomer")).not.toBe(newcomerId);
+    expect(await authenticate(sibling, "equal-newcomer", false, newcomer)).not.toBe(newcomerId);
+    // Keep the sibling's automatic device join separate from this invitation race.
+    await pauseDeviceJoins(sibling);
     await keepSession(creator, "equal-creator");
     await keepSession(member, "equal-member");
     await joinPair(creator, member, "Equal member room");
@@ -1240,7 +1358,7 @@ test("an offline browser catches up through two rotations and resumes a saved ac
     const founder = await first.newPage();
     const member = await second.newPage();
     await authenticate(founder, "offline-rotation", true);
-    const device = await authenticate(member, "offline-rotation");
+    const device = await authenticate(member, "offline-rotation", false, founder);
     await joinPair(founder, member, "Offline test room");
     const group = "/api/groups/" + await activeGroupId(founder);
     await openPage(member, "Settings");
@@ -1350,7 +1468,7 @@ test("revoking an offline device releases retention and the founder removes it o
     const founder = await first.newPage();
     const member = await second.newPage();
     await authenticate(founder, "offline-revocation", true);
-    const device = await authenticate(member, "offline-revocation");
+    const device = await authenticate(member, "offline-revocation", false, founder);
     await joinPair(founder, member, "Revocation test room");
     const group = "/api/groups/" + await activeGroupId(founder);
     await member.close();
@@ -1407,10 +1525,14 @@ test("personal history retries encrypted uploads and restores both key versions 
   try {
     let founder = await first.newPage();
     const member = await second.newPage();
+    const restored = await fresh.newPage();
     const moderator = await moderatorContext.newPage();
     await authenticate(moderator, "history-room-member", true);
     await authenticate(founder, account, true);
-    await authenticate(member, account);
+    await authenticate(member, account, false, founder);
+    await pauseDeviceJoins(restored);
+    await authenticate(restored, account, false, founder);
+    await expect(restored.getByLabel("Personal history sync")).toHaveText("No personal history backup");
     await keepSession(moderator, "history-room-member");
     await joinPair(founder, member, "History test room");
     const group = "/api/groups/" + await activeGroupId(founder);
@@ -1495,7 +1617,7 @@ test("personal history retries encrypted uploads and restores both key versions 
     await member.unroute("**" + api + "/backup");
 
     await sync(member);
-    await expect(member.getByRole("alert")).toHaveText("Group archive temporarily unavailable");
+    await expect(member.getByRole("alert").filter({ hasText: "Group archive temporarily unavailable" })).toBeVisible();
     await expect(member.getByText("History key version 2")).toBeVisible();
     await expect(saved(member).getByText("second private history message", { exact: true })).toBeVisible();
     await member.unroute(memberArchive);
@@ -1508,8 +1630,7 @@ test("personal history retries encrypted uploads and restores both key versions 
     expect(ciphertexts.map((entry) => entry.key_version)).toEqual([1, 1, 2]);
     expect(JSON.stringify(ciphertexts)).not.toContain("private history message");
 
-    const restored = await fresh.newPage();
-    await authenticate(restored, account);
+    await keepSession(restored, account);
     await openSettings(restored, "Recover history");
     await restored.getByLabel("History passphrase").fill("incorrect history passphrase");
     await restored.getByRole("button", { name: "Unlock personal history" }).click();
@@ -1592,7 +1713,7 @@ test("authenticated WebSocket hints deliver without polling and reconcile after 
     await anonymous.close();
 
     await authenticate(founder, "live-chat-pair", true);
-    const device = await authenticate(member, "live-chat-pair");
+    const device = await authenticate(member, "live-chat-pair", false, founder);
     await authenticate(outsider, "live-outsider", true);
     await expect.poll(() => outsideHints).toBeGreaterThan(0);
     const initialOutsideHints = outsideHints;
@@ -1674,6 +1795,14 @@ test("restores both history key versions through trusted pairing and a saved rec
   try {
     const trusted = await trustedContext.newPage();
     await authenticate(trusted, account, true);
+    const paired = await pairingContext.newPage();
+    const recovered = await recoveryContext.newPage();
+    await pauseDeviceJoins(paired);
+    await pauseDeviceJoins(recovered);
+    await authenticate(paired, account, false, trusted);
+    await authenticate(recovered, account, false, trusted);
+    await expect(paired.getByLabel("Personal history sync")).toHaveText("No personal history backup");
+    await expect(recovered.getByLabel("Personal history sync")).toHaveText("No personal history backup");
     await openSettings(trusted, "Recover history");
     await trusted.getByLabel("History passphrase").fill(passphrase);
     await trusted.getByRole("button", { name: "Unlock personal history" }).click();
@@ -1692,8 +1821,7 @@ test("restores both history key versions through trusted pairing and a saved rec
     await openSettings(trusted, "Recover history");
     await expect(saved(trusted).getByText("history under rotated key", { exact: true })).toBeVisible();
 
-    const paired = await pairingContext.newPage();
-    await authenticate(paired, account);
+    await keepSession(paired, account);
     await openSettings(paired, "Recover history");
     const requestPairing = paired.getByRole("button", { name: "Request history pairing" });
     const pairingCode = paired.getByLabel("New browser pairing code");
@@ -1740,10 +1868,9 @@ test("restores both history key versions through trusted pairing and a saved rec
     expect(frames[0]).not.toContain(secret);
     expect(frames[0]).not.toContain(passphrase);
 
-    await trusted.close();
     await paired.close();
-    const recovered = await recoveryContext.newPage();
-    await authenticate(recovered, account);
+    await keepSession(recovered, account);
+    await trusted.close();
     await openSettings(recovered, "Recover history");
     const recovery = recovered.getByLabel("Recovery secret", { exact: true });
     await recovery.fill("ghr1." + "A".repeat(43));
@@ -1856,7 +1983,7 @@ test("recovers a send rejected at the rotation boundary exactly once", async ({ 
     const founder = await founderContext.newPage();
     const member = await memberContext.newPage();
     await authenticate(founder, "boundary-recovery", true);
-    const memberId = await authenticate(member, "boundary-recovery");
+    const memberId = await authenticate(member, "boundary-recovery", false, founder);
     await joinPair(founder, member, "Boundary recovery");
     const groupId = await activeGroupId(founder);
     const path = "/api/groups/" + groupId + "/messages";
@@ -1956,33 +2083,25 @@ test("account groups wait for browser approval and a verified Welcome before ena
     }).toBe(1);
     await issuer.close();
 
-    const joiningId = await authenticate(joining, account);
-    await openGroup(joining, room);
-    await expect(groups(joining).getByRole("button", { name: room })).toContainText("Device approval required");
-    await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Device approval required");
-    await expect(joining.getByRole("textbox", { name: "Message" })).toHaveCount(0);
-    await expect(joining.getByRole("list", { name: "Messages" })).toHaveCount(0);
-    await expect(joining.getByRole("region", { name: "Members" })).toHaveCount(0);
-    expect(await (await joining.request.get("/api/membership-inbox")).json()).toEqual([]);
-    expect((await joining.request.get(groupPath + "/roster")).status()).toBe(403);
-    expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(403);
+    await submitCredentials(joining, account);
+    await expect(joining.getByRole("heading", { name: /^Check / })).toBeVisible();
+    await expect(groups(joining)).toHaveCount(0);
+    expect((await joining.request.get("/api/groups")).status()).toBe(403);
+    expect((await joining.request.get("/api/membership-inbox")).status()).toBe(401);
+    expect((await joining.request.get(groupPath + "/roster")).status()).toBe(401);
+    expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(401);
     expect((await joining.request.put(groupPath + "/messages/" + randomUUID(), {
       headers, data: { epoch: 1, ciphertext: "YQ==", encrypted_sender_data: "Yg==" },
-    })).status()).toBe(403);
-    await openSettings(joining, "Manage devices");
-    await expect(deviceRow(joining, joiningId)).toContainText("Approval required");
-    await expect(joining.getByRole("button", { name: "Approve for groups" })).toHaveCount(0);
-    const identity = await browserIdentity(joining);
-    expect((await joining.request.put("/api/browser/devices/" + joiningId + "/group-approval", {
-      headers, data: { proof_b64: await ownApprovalProof(joining, identity) },
-    })).status()).toBe(403);
-    await openGroup(joining, room);
+    })).status()).toBe(401);
+    expect((await joining.request.get("/api/browser/history/" + account + "/backup")).status()).toBe(403);
 
     const sentJoin = hold();
     const queued = hold();
     const requestBodies: string[] = [];
     const joinRoute = "**" + groupPath + "/device-joins";
+    let joiningId: string;
     await joiningContext.route(joinRoute, async (route) => {
+      if (requestBodies.length > 0) return route.abort();
       requestBodies.push(route.request().postData() ?? "");
       sentJoin.release();
       await requestGate.untilReleased;
@@ -1992,12 +2111,16 @@ test("account groups wait for browser approval and a verified Welcome before ena
       await route.abort();
       queued.release();
     });
-    await approveBrowser(approved, joiningId);
+    await keepSession(approved, account);
+    await approveSignIn(approved, joining, passphrase);
+    joiningId = await signedInDevice(joining, account);
     await sentJoin.untilReleased;
     await approved.close();
     requestGate.release();
     await queued.untilReleased;
+    await openGroup(joining, room);
     await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Joining…");
+    await expect(joining.getByLabel("Personal history sync")).toHaveText("Personal history synced");
 
     await joiningContext.unroute(joinRoute);
     const retried = joining.waitForRequest((request) => request.url().endsWith(groupPath + "/device-joins")
@@ -2027,20 +2150,13 @@ test("account groups wait for browser approval and a verified Welcome before ena
     await sync(joining);
     await expect(joining.getByText("Epoch 2", { exact: true })).toBeVisible();
     await expect(joining.getByRole("textbox", { name: "Message" })).toBeEnabled();
-    await expect(joining.getByText(older, { exact: true })).toHaveCount(0);
     expect((await joining.request.get(groupPath + "/epochs/1/messages")).status()).toBe(403);
     await openGroup(returning, room);
     await send(joining, "Sent by the newly enrolled browser");
     await expect(returning.getByText("Sent by the newly enrolled browser", { exact: true })).toBeVisible();
     await send(returning, "Received after enrollment");
-    await expect(joining.getByText("Received after enrollment", { exact: true })).toBeVisible();
-    await expect(joining.getByRole("list", { name: "Messages" })).not.toContainText(older);
-
-    await openSettings(joining, "Recover history");
-    await joining.getByLabel("History passphrase").fill(passphrase);
-    await joining.getByRole("button", { name: "Unlock personal history" }).click();
-    await expect(joining.getByRole("list", { name: "Saved messages" })).toContainText(older);
-    await openGroup(joining, room);
+    await expect(joining.getByRole("list", { name: "Messages", exact: true })
+      .getByText("Received after enrollment", { exact: true })).toBeVisible();
     await expect(joining.getByRole("list", { name: "Messages" })).toContainText(older);
     await expect(joining.getByRole("list", { name: "Messages" }).getByRole("listitem")
       .filter({ hasText: older }).locator("strong")).toHaveText(issuerAccount);
@@ -2051,13 +2167,15 @@ test("account groups wait for browser approval and a verified Welcome before ena
   }
 });
 
-test("a joined browser restores personal history into the open conversation", async ({ browser, baseURL }) => {
+test("root approval restores history after a browser restart and merges it with live messages", async ({ browser, baseURL }, testInfo) => {
   if (!baseURL) throw new Error("Missing browser test URL.");
   test.setTimeout(75_000);
-  const [ownerContext, joiningContext] = await Promise.all([
-    browser.newContext({ baseURL }),
-    browser.newContext({ baseURL }),
-  ]);
+  const profileDir = await mkdtemp(join(tmpdir(), "group-chat-root-browser-"));
+  const launch = () => browser.browserType().launchPersistentContext(profileDir, {
+    ...testInfo.project.use.launchOptions, baseURL,
+  });
+  let ownerContext = await launch();
+  const joiningContext = await browser.newContext({ baseURL });
   const restoreStarted = hold();
   const allowRestore = hold();
   const account = "conversation-history";
@@ -2067,15 +2185,17 @@ test("a joined browser restores personal history into the open conversation", as
   const second = "Second message from before enrollment";
   const unrelated = "Message from the other conversation";
   const shared = "Message also received live";
+  const passphrase = "conversation test history passphrase";
+  const transferPath = "**/api/browser/login-history";
   const saved = (page: Page) => page.getByRole("list", { name: "Saved messages", exact: true });
   const rows = (page: Page) => page.getByRole("list", { name: "Messages", exact: true }).locator("li p");
 
   try {
-    const owner = await ownerContext.newPage();
+    let owner = await ownerContext.newPage();
     const joining = await joiningContext.newPage();
     await authenticate(owner, account, true);
     await openSettings(owner, "Recover history");
-    await owner.getByLabel("History passphrase").fill("conversation test history passphrase");
+    await owner.getByLabel("History passphrase").fill(passphrase);
     await owner.getByRole("button", { name: "Unlock personal history" }).click();
     await expect(owner.getByText("History key version 1")).toBeVisible();
     await owner.getByRole("button", { name: "Show recovery secret" }).click();
@@ -2098,14 +2218,31 @@ test("a joined browser restores personal history into the open conversation", as
     for (const text of [first, second, unrelated]) {
       await expect(saved(owner).getByText(text, { exact: true })).toBeVisible();
     }
+    const setup = owner.getByRole("region", { name: "Automatic history transfer" });
+    await setup.getByLabel("History backup passphrase").fill("incorrect history backup passphrase");
+    await setup.getByRole("button", { name: "Enable automatic history transfer" }).click();
+    await expect(setup.getByRole("alert")).toContainText("Could not unlock the history backup");
+    await setup.getByLabel("History backup passphrase").fill(passphrase);
+    await setup.getByRole("button", { name: "Enable automatic history transfer" }).click();
+    await expect(setup).toContainText("Automatic history transfer is set up on this browser.");
+    expect(await owner.evaluate(() => JSON.stringify(localStorage))).not.toContain(secret);
+    expect(await owner.evaluate(() => JSON.stringify(localStorage))).not.toContain(passphrase);
+    await ownerContext.close();
+    ownerContext = await launch();
+    owner = await ownerContext.newPage();
+    await owner.goto("/");
+    await keepSession(owner, account);
 
     // Keep the other group awaiting enrollment while the normal join completes for this room.
     await joiningContext.route("**" + otherPath + "/device-joins", (route) => route.fulfill({ status: 503 }));
-    const joiningId = await authenticate(joining, account);
+    await joiningContext.route(transferPath, (route) => route.abort());
+    const decision = owner.waitForRequest((request) => request.url().includes("/login-requests/") && request.method() === "PUT");
+    const joiningId = await authenticate(joining, account, false, owner);
+    const wire = (await decision).postData() ?? "";
+    expect(wire).not.toContain(secret);
+    expect(wire).not.toContain(passphrase);
+    await expect(joining.getByLabel("Personal history sync")).toContainText("Retrying");
     await openGroup(joining, room);
-    await expect(joining.getByRole("region", { name: "Group participation" })).toHaveText(/Device approval required/);
-    await expect(joining.getByRole("textbox", { name: "Message" })).toHaveCount(0);
-    await approveBrowser(owner, joiningId);
     await openGroup(owner, room);
     await expect(joining.getByText("Epoch 1", { exact: true })).toBeVisible();
     await expect(joining.getByRole("textbox", { name: "Message" })).toBeEnabled();
@@ -2115,22 +2252,20 @@ test("a joined browser restores personal history into the open conversation", as
 
     await send(owner, shared);
     await expect(rows(joining)).toHaveText([shared]);
-    await openSettings(owner, "Recover history");
-    await expect(saved(owner).getByText(shared, { exact: true })).toBeVisible();
 
     await joiningContext.route("**/api/browser/history/" + account + "/entries?after=0", async (route) => {
       restoreStarted.release();
       await allowRestore.untilReleased;
       await route.continue();
     }, { times: 1 });
-    await openSettings(joining, "Recover history");
-    await joining.getByLabel("Recovery secret", { exact: true }).fill(secret);
-    await joining.getByRole("button", { name: "Restore with recovery secret" }).click();
+    await joiningContext.unroute(transferPath);
+    await joining.reload();
     await restoreStarted.untilReleased;
     await openGroup(joining, room);
     await expect(rows(joining)).toHaveText([shared]);
     allowRestore.release();
     await expect(rows(joining)).toHaveText([first, second, shared]);
+    await expect(joining.getByLabel("Personal history sync")).toHaveText("Personal history synced");
     await expect(joining.getByRole("list", { name: "Messages", exact: true }).locator("li strong"))
       .toHaveText([account, account, account]);
 
@@ -2152,13 +2287,18 @@ test("a joined browser restores personal history into the open conversation", as
     for (const text of [first, second, unrelated, shared]) {
       await expect(saved(joining).getByText(text, { exact: true })).toBeVisible();
     }
+    await joining.reload();
+    await openGroup(joining, room);
+    await expect(rows(joining)).toHaveText([first, second, shared]);
+    await expect(joining.getByLabel("Personal history sync")).toHaveText("Personal history synced");
   } finally {
     allowRestore.release();
     await Promise.all([ownerContext.close(), joiningContext.close()]);
+    await rm(profileDir, { recursive: true, force: true });
   }
 });
 
-test("revoking a browser cancels its queued device join", async ({ browser, baseURL }) => {
+test("revoking a browser cancels its queued device join and approved history delivery", async ({ browser, baseURL }) => {
   if (!baseURL) throw new Error("Missing browser test URL.");
   test.setTimeout(60_000);
   const ownerContext = await browser.newContext({ baseURL });
@@ -2168,29 +2308,87 @@ test("revoking a browser cancels its queued device join", async ({ browser, base
     const owner = await ownerContext.newPage();
     const joining = await joiningContext.newPage();
     const account = "enrollment-cancellation";
+    const passphrase = "history before browser revocation";
     await authenticate(owner, account, true);
+    await openSettings(owner, "Recover history");
+    await owner.getByLabel("History passphrase").fill(passphrase);
+    await owner.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(owner.getByText("History key version 1")).toBeVisible();
     await createGroup(owner, room);
     const groupPath = "/api/groups/" + await activeGroupId(owner);
     const joinPath = groupPath + "/device-joins";
     await owner.route("**" + joinPath, (route) => route.fulfill({ json: [] }));
-    const joiningId = await authenticate(joining, account);
+    await joining.route("**/api/browser/login-history", (route) => route.abort());
     const submitted = joining.waitForResponse((response) => response.url().endsWith(joinPath)
       && response.request().method() === "POST" && response.ok());
-    await approveBrowser(owner, joiningId);
+    await submitCredentials(joining, account);
+    await keepSession(owner, account);
+    await approveSignIn(owner, joining, passphrase);
+    const joiningId = await signedInDevice(joining, account);
     await submitted;
+    expect((await joining.request.get("/api/browser/login-history")).status()).toBe(200);
     await openGroup(joining, room);
     await expect(joining.getByRole("region", { name: "Group participation" })).toContainText("Joining…");
     expect(await (await owner.request.get(joinPath)).json()).toMatchObject([{ device_id: joiningId }]);
+    await openSettings(owner, "Manage devices");
     await deviceRow(owner, joiningId).getByRole("button", { name: "Revoke", exact: true }).click();
     await expect(deviceRow(owner, joiningId)).toContainText("Revoked");
     expect(await (await owner.request.get(joinPath)).json()).toEqual([]);
     expect((await joining.request.get("/api/membership-inbox")).status()).toBe(401);
+    expect((await joining.request.get("/api/browser/login-history")).status()).toBe(401);
     await expect(joining.getByRole("button", { name: "Sign in", exact: true })).toBeEnabled();
     await openGroup(owner, room);
     await send(owner, "The approved browser still has access");
-    await expect(owner.getByText("The approved browser still has access", { exact: true })).toBeVisible();
+    await expect(owner.getByRole("list", { name: "Messages", exact: true })
+      .getByText("The approved browser still has access", { exact: true })).toBeVisible();
   } finally {
     await Promise.all([ownerContext.close(), joiningContext.close()]);
+  }
+});
+
+test("the browser rejects an approved history envelope for a different key or request", async ({ browser, baseURL }) => {
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  const rootContext = await browser.newContext({ baseURL });
+  const recipientContext = await browser.newContext({ baseURL });
+  const path = "/api/browser/login-history";
+  const account = "history-envelope-binding";
+  const passphrase = "protected history envelope passphrase";
+  try {
+    const root = await rootContext.newPage();
+    const recipient = await recipientContext.newPage();
+    await authenticate(root, account, true);
+    await openSettings(root, "Recover history");
+    await root.getByLabel("History passphrase").fill(passphrase);
+    await root.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(root.getByText("History key version 1")).toBeVisible();
+    let tamper: "key" | "request" | "none" = "key";
+    await recipient.route("**" + path, async (route) => {
+      const response = await route.fetch();
+      const transfer = await response.json() as {
+        request_id: string; recipient_key: string; envelope: { public_key: string; ciphertext: string };
+      };
+      if (tamper === "key") transfer.recipient_key = transfer.envelope.public_key;
+      if (tamper === "request") transfer.request_id = randomUUID();
+      await route.fulfill({ response, json: transfer });
+    });
+    await submitCredentials(recipient, account);
+    await keepSession(root, account);
+    await approveSignIn(root, recipient, passphrase);
+    await signedInDevice(recipient, account);
+    const status = recipient.getByLabel("Personal history sync");
+    await expect(status).toContainText("Personal history sync failed");
+    const transfer = await (await recipient.request.get(path)).text();
+    expect(transfer).toContain("ciphertext");
+    tamper = "request";
+    await recipient.reload();
+    await expect(status).toContainText("Personal history sync failed");
+    expect(await (await recipient.request.get(path)).text()).toBe(transfer);
+    tamper = "none";
+    await recipient.reload();
+    await expect(status).toHaveText("Personal history synced");
+    expect(await (await recipient.request.get(path)).json()).toBeNull();
+  } finally {
+    await Promise.all([rootContext.close(), recipientContext.close()]);
   }
 });
 
@@ -2247,8 +2445,7 @@ test("account members share presence and sender labels and are removed together"
     await inviteAndAccept(remaining, 2);
     await expect(options).toHaveText(["Select a friend"]);
 
-    const siblingId = await authenticate(sibling, peerName);
-    await approveBrowser(peer, siblingId);
+    await authenticate(sibling, peerName, false, peer);
     await openGroup(peer, room);
     await expect(sibling.getByText("Epoch 3", { exact: true })).toBeVisible();
     await expect(owner.getByText("Epoch 3", { exact: true })).toBeVisible();
@@ -2267,14 +2464,13 @@ test("account members share presence and sender labels and are removed together"
     await expect(senderLabel("From the first enrolled browser")).toHaveText(peerName);
     await expect(senderLabel("From the second enrolled browser")).toHaveText(peerName);
 
-    const pendingId = await authenticate(pending, peerName);
     const joinsPath = path + "/device-joins";
     for (const page of [owner, peer, sibling, remaining]) {
       await page.route("**" + joinsPath, (route) => route.fulfill({ json: [] }));
     }
     const queued = pending.waitForResponse((response) => response.url().endsWith(joinsPath)
       && response.request().method() === "POST" && response.ok());
-    await approveBrowser(peer, pendingId);
+    const pendingId = await authenticate(pending, peerName, false, peer);
     const pendingPackage = (await queued).request().postDataJSON() as object;
     expect(await (await owner.request.get(joinsPath)).json()).toMatchObject([{ device_id: pendingId }]);
 

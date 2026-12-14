@@ -130,7 +130,12 @@ export interface ChatView {
   chatError?: string;
   retryAt?: number;
   joinedGroupId?: string;
-  personalHistory?: { version: number; messages: readonly PersonalMessage[]; error: string };
+}
+
+export interface HistoryView {
+  version: number;
+  messages: readonly PersonalMessage[];
+  error: string;
 }
 
 export class GroupEpochPending extends Error {
@@ -197,6 +202,8 @@ function validateTransitionRoster(current: Roster, next: Roster, commit: SignedC
 
 export class GroupChat {
   private personalHistory?: PersonalHistory;
+  private activeHistorySync: Promise<HistoryView | undefined> | undefined;
+  private syncHistoryAgain = false;
   private invitations: Invitation[] = [];
   private accountGroups: AccountGroup[] | undefined;
   private activeSync: Promise<ChatView> | undefined;
@@ -214,15 +221,19 @@ export class GroupChat {
   }
 
   async unlockHistory(passphrase: string): Promise<void> {
-    await this.run(async () => {
+    await this.withHistoryLock(async () => {
       this.personalHistory = await PersonalHistory.unlock(this.account, passphrase);
     });
   }
 
   async recoverHistory(secret: string): Promise<void> {
-    await this.run(async () => {
+    await this.withHistoryLock(async () => {
       this.personalHistory = await PersonalHistory.recover(this.account, secret);
     });
+  }
+
+  useRecoveredHistory(history: PersonalHistory): void {
+    this.personalHistory ??= history;
   }
 
   historyRecoverySecret(): Promise<string> {
@@ -231,7 +242,7 @@ export class GroupChat {
   }
 
   async rotateHistory(): Promise<void> {
-    await this.run(async () => {
+    await this.withHistoryLock(async () => {
       if (!this.personalHistory) throw new Error("Unlock personal history first.");
       try {
         await this.personalHistory.rotate();
@@ -240,6 +251,34 @@ export class GroupChat {
         throw error;
       }
     });
+  }
+
+  private async withHistoryLock<T>(use: () => Promise<T>): Promise<T> {
+    return await navigator.locks.request("group-chat-history:" + this.deviceId, use);
+  }
+
+  syncHistory(): Promise<HistoryView | undefined> {
+    if (!this.personalHistory) return Promise.resolve(undefined);
+    if (this.activeHistorySync) {
+      this.syncHistoryAgain = true;
+    } else {
+      this.activeHistorySync = this.withHistoryLock(async () => {
+        let view: HistoryView | undefined;
+        do {
+          this.syncHistoryAgain = false;
+          const history = this.personalHistory!;
+          let error = "";
+          try {
+            await this.syncPersonalHistory(history);
+          } catch (problem) {
+            error = problem instanceof Error ? problem.message : "Could not sync personal history.";
+          }
+          view = { version: history.version, messages: history.messages, error };
+        } while (this.syncHistoryAgain);
+        return view;
+      }).finally(() => { this.activeHistorySync = undefined; });
+    }
+    return this.activeHistorySync;
   }
 
   private run<T>(use: (data: ChatData, save: Save) => Promise<T>): Promise<T> {
@@ -551,15 +590,6 @@ export class GroupChat {
         }
         chatError = error instanceof Error ? error.message : "Could not sync group chat.";
       }
-      const personalHistory = this.personalHistory;
-      let historyError = "";
-      if (personalHistory) {
-        try {
-          await this.syncPersonalHistory(personalHistory, data, save);
-        } catch (error) {
-          historyError = error instanceof Error ? error.message : "Could not sync personal history.";
-        }
-      }
       const retryAt = Math.min(this.enrollmentRetryAt ?? Infinity, ...this.rotationRetries.values());
       return {
         groups: this.groupViews(data),
@@ -567,9 +597,6 @@ export class GroupChat {
         ...(Number.isFinite(retryAt) ? { retryAt } : {}),
         ...(data.joinedGroupId ? { joinedGroupId: data.joinedGroupId } : {}),
         chatError,
-        ...(personalHistory ? {
-          personalHistory: { version: personalHistory.version, messages: personalHistory.messages, error: historyError },
-        } : {}),
       };
     });
   }
@@ -982,24 +1009,54 @@ export class GroupChat {
 
   private async syncData(data: ChatData, save: Save): Promise<void> {
     await this.syncMembership(data, save);
-    for (const group of data.groups) await this.syncGroup(group, save);
+    for (const group of data.groups) {
+      if (group.registered && group.state?.policy === "equal-member" && this.accountGroups
+          && !this.accountGroups.some(({ group_id }) => group_id === group.id)) {
+        this.rotationRetries.delete(group.id);
+        continue;
+      }
+      await this.syncGroup(group, save);
+    }
   }
 
-  private async syncPersonalHistory(history: PersonalHistory, data: ChatData, save: Save): Promise<void> {
+  private async syncPersonalHistory(history: PersonalHistory): Promise<void> {
     await history.refresh();
-    for (const group of data.groups) {
-      for (const entry of group.history) {
-        if (entry.index === null || entry.accountSync === "synced") continue;
-        if (!entry.accountSync || entry.accountSync === "pending") {
-          entry.accountSync = await history.encrypt({
-            id: entry.id, group: group.id, title: group.name, sender: entry.sender, text: entry.text, index: entry.index,
-          });
-          await save();
+    const pending = await this.run(async (data, save) => {
+      const uploads: { groupId: string; id: string; packet: HistoryUpload }[] = [];
+      let changed = false;
+      for (const group of data.groups) {
+        for (const entry of group.history) {
+          if (entry.index === null || entry.accountSync === "synced") continue;
+          if (!entry.accountSync || entry.accountSync === "pending") {
+            entry.accountSync = await history.encrypt({
+              id: entry.id, group: group.id, title: group.name, sender: entry.sender, text: entry.text, index: entry.index,
+            });
+            changed = true;
+          }
+          uploads.push({ groupId: group.id, id: entry.id, packet: entry.accountSync });
         }
-        await history.upload(entry.accountSync);
-        entry.accountSync = "synced";
-        await save();
       }
+      if (changed) await save();
+      return uploads;
+    });
+    const uploaded = new Map<string, Set<string>>();
+    try {
+      for (const { groupId, id, packet } of pending) {
+        await history.upload(packet);
+        const ids = uploaded.get(groupId) ?? new Set<string>();
+        ids.add(id);
+        uploaded.set(groupId, ids);
+      }
+    } finally {
+      if (uploaded.size) await this.run(async (data, save) => {
+        for (const group of data.groups) {
+          const ids = uploaded.get(group.id);
+          if (ids) for (const entry of group.history) {
+            if (ids.has(entry.id)) entry.accountSync = "synced";
+          }
+        }
+        await save();
+      });
     }
     await history.restore();
   }
