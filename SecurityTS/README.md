@@ -85,6 +85,6 @@ Serve the directory with `python -m http.server 8765 --bind 127.0.0.1 --director
 
 ## Attachments
 
-Use `encryptAttachmentBlob` to emit ciphertext parts to a backpressured sink. Recipients can open one authenticated part with `decryptAttachmentChunk` or verify the complete ciphertext with `decryptAttachmentBlob` or `decryptAttachmentParts`. The [attachment format](../SecurityPY/ATTACHMENT_FORMAT.md) describes the encrypted descriptor, cancellation, and the upload sequence.
+Use `encryptAttachmentBlob` for Blob or File input or `encryptAttachmentChunks` for a synchronous or asynchronous iterable of plaintext chunks. Both wait for the numbered sink before reading the next chunk. Recipients can open an authenticated part with `decryptAttachmentChunk` or verify the complete ciphertext with `decryptAttachmentBlob` or `decryptAttachmentParts`. Keep decrypted output only after verification succeeds. The [attachment format](../SecurityPY/ATTACHMENT_FORMAT.md) describes the encrypted descriptor, cancellation, and upload sequence.
 
-See the [Python parity checklist](PARITY.md) for the public method mappings, protocol representations, and cross-language coverage.
+See the [security module parity matrix](../docs/security-module-parity.md) for public API mappings, shared formats and cross-language coverage.

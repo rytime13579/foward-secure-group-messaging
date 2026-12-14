@@ -49,7 +49,7 @@ def _string(value: object) -> str:
 
 
 def _index(value: object) -> int:
-    if type(value) is not int or value < 0:
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
         raise ValueError("Invalid membership index.")
     return value
 

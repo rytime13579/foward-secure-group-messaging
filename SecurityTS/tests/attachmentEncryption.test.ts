@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import {
   AttachmentEncryptor, AttachmentError, AttachmentLayout, decryptAttachmentBlob, decryptAttachmentChunk,
-  decryptAttachmentParts, encryptAttachmentBlob, parseAttachmentDescriptor,
+  decryptAttachmentParts, encryptAttachmentBlob, encryptAttachmentChunks, parseAttachmentDescriptor,
 } from "discord2-security-ts";
 import type { AttachmentDescriptor, AttachmentMetadata } from "discord2-security-ts";
 import { bytesToHex, equalBytes, fromPythonHex } from "../src/internal/bytes.ts";
@@ -216,4 +216,38 @@ test("deterministic shared vectors and nonce counter encoding", async (t) => {
       assert(equalBytes(chunk, chunks[number - 1]!));
     });
   }
+});
+
+test("incremental plaintext sources are backpressured and closed on cancellation", async () => {
+  const block = new Uint8Array(CHUNK);
+  const input = metadata(CHUNK + DATA.length);
+  const parts: Uint8Array[] = [];
+  async function* source(): AsyncGenerator<Uint8Array> {
+    yield block;
+    assert.equal(parts.length, 1);
+    yield DATA;
+  }
+  const sender = await encryptAttachmentChunks(source(), input, (part, number) => {
+    assert.equal(number, parts.length + 1);
+    parts.push(part);
+  });
+  await decryptAttachmentParts(parts, sender.descriptor(STORE), input, (chunk, number) => {
+    assert.deepEqual(chunk, number === 1 ? block : DATA);
+  });
+  await assert.rejects(encryptAttachmentChunks([block], input, () => {}), AttachmentError);
+  await assert.rejects(encryptAttachmentChunks([block, DATA, new Uint8Array()], input, () => {}), AttachmentError);
+
+  const controller = new AbortController();
+  let closed = false;
+  async function* interrupted(): AsyncGenerator<Uint8Array> {
+    try {
+      yield block;
+      assert.fail("Cancellation must stop the source before the next read");
+    } finally {
+      closed = true;
+    }
+  }
+  await assert.rejects(encryptAttachmentChunks(interrupted(), input, () => controller.abort(), controller.signal),
+    { name: "AbortError" });
+  assert(closed);
 });

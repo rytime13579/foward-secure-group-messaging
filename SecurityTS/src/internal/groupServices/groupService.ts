@@ -1,6 +1,6 @@
 import { concatBytes, equalBytes } from "../bytes.ts";
 import type { Bytes } from "../bytes.ts";
-import { generateX25519PrivateKey, hmacSha256, InvalidSignature, randomBytes, sha256, signEd25519, verifyEd25519, x25519PublicKey } from "../crypto.ts";
+import { generateX25519PrivateKey, hmacSha256, randomBytes, sha256, signEd25519, x25519PublicKey } from "../crypto.ts";
 import { ManagedGroupState } from "../../models/groupModels/managedGroupState.ts";
 import { requireInitSecret } from "../../models/groupModels/groupState.ts";
 import type { EpochSecrets } from "../../models/groupModels/groupState.ts";
@@ -15,7 +15,7 @@ import type { Commit, SignedCommit } from "../../models/keyModels/protocols/comm
 import { Proposal, removalTargets } from "../../models/keyModels/protocols/proposal.ts";
 import type { Welcome } from "../../models/keyModels/protocols/welcome.ts";
 import type { User } from "../../models/user.ts";
-import { encodeBody, encodeContext, genesisTranscriptHash } from "./groupServiceHelpers/commitCodec.ts";
+import { encodeBody, encodeContext, genesisTranscriptHash, verifyCommitSignature } from "./groupServiceHelpers/commitCodec.ts";
 import { deriveEpochSecrets, deriveNextSeed } from "./groupServiceHelpers/epochKeySchedule.ts";
 import { WelcomeService } from "./groupServiceHelpers/welcomeService.ts";
 import { consumePackage, verifyPackage } from "./keyServices/keyPackageService.ts";
@@ -147,14 +147,7 @@ export class GroupService {
     const sender = commit.senderLeafIndex;
     if (!Number.isSafeInteger(sender) || sender === state.ownLeafIndex) throw new Error("Invalid remote committer.");
     const senderKey = state.requireActiveSigningKey(sender);
-    if (commit.confirmationTag.length !== 32) throw new Error("Invalid Commit confirmation tag.");
-    const body = encodeBody(context, commit);
-    if (!verifyEd25519(senderKey, commit.signature, concatBytes(body, commit.confirmationTag))) {
-      throw new InvalidSignature("Invalid membership Commit signature.");
-    }
-    const proposal = commit.proposals[0]!;
-    requireCommitter(state.policy, sender, proposal.action, proposal.targetLeafIndex);
-    return body;
+    return verifyCommitSignature(context, commit as SignedCommit, senderKey, state.policy);
   }
 
   verifyRemoval(state: ManagedGroupState, commit: SignedCommit): void {

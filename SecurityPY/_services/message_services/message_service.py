@@ -7,10 +7,10 @@ from struct import pack
 from threading import Lock
 
 from cryptography.hazmat.primitives import hashes
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.hkdf import HKDFExpand
 
+from ..signatures import verify_ed25519
 from ...models.group_models.group_state import EpochSecrets, GroupState, SenderRatchet
 from ...models.group_models.managed_group_state import ManagedGroupState
 from ...models.key_models.protocols.application_message import ApplicationMessage
@@ -165,7 +165,7 @@ class _MessageService:
     ) -> str:
         signed = AESGCM(message_key).decrypt(nonce, message.ciphertext, aad)
         signature, payload = signed[:64], signed[64:]
-        Ed25519PublicKey.from_public_bytes(public_key).verify(signature, _SIGNATURE_LABEL + aad + payload)
+        verify_ed25519(public_key, signature, _SIGNATURE_LABEL + aad + payload)
         return payload.decode("utf-8")
 
     def _ratchet(

@@ -1,6 +1,6 @@
 """Version 1 image and video attachment encryption for trusted clients."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from hashlib import sha256
 from hmac import compare_digest
@@ -314,22 +314,64 @@ def _check_cancelled(cancelled: Callable[[], bool] | None) -> None:
         raise InterruptedError("Attachment processing cancelled")
 
 
+def encrypt_attachment_chunks(
+    source: Iterable[bytes], metadata: AttachmentMetadata, write_part: Callable[[bytes, int], None], *,
+    cancelled: Callable[[], bool] | None = None,
+) -> AttachmentEncryptor:
+    """Encrypt one plaintext chunk per iteration and pass each wire part to the sink."""
+    _check_cancelled(cancelled)
+    sender = AttachmentEncryptor(metadata)
+    for index, plaintext in enumerate(source):
+        _check_cancelled(cancelled)
+        if index >= metadata.layout.chunk_count:
+            raise AttachmentError("Unexpected extra plaintext chunk")
+        part = sender.encrypt_chunk(plaintext)
+        _check_cancelled(cancelled)
+        write_part(part, index + 1)
+        _check_cancelled(cancelled)
+    _check_cancelled(cancelled)
+    _ = sender.finish()
+    return sender
+
+
 def encrypt_attachment(
     source: BinaryIO, destination: BinaryIO, metadata: AttachmentMetadata, *,
     cancelled: Callable[[], bool] | None = None,
 ) -> AttachmentEncryptor:
     """Stream an entire attachment using bounded reads/writes and return its finished sender."""
-    sender = AttachmentEncryptor(metadata)
-    for index in range(metadata.layout.chunk_count):
-        _check_cancelled(cancelled)
-        plaintext = _read_exact(source, metadata.layout.plaintext_part_bytes(index))
-        part = sender.encrypt_chunk(plaintext)
-        _check_cancelled(cancelled)
-        _write_all(destination, part)
-    if source.read(1):
-        raise AttachmentError("Plaintext exceeds the declared size")
+    def chunks() -> Iterator[bytes]:
+        for index in range(metadata.layout.chunk_count):
+            yield _read_exact(source, metadata.layout.plaintext_part_bytes(index))
+        if source.read(1):
+            raise AttachmentError("Plaintext exceeds the declared size")
+
+    return encrypt_attachment_chunks(chunks(), metadata, lambda part, _: _write_all(destination, part),
+                                     cancelled=cancelled)
+
+
+def decrypt_attachment_parts(
+    source: Iterable[bytes], descriptor: AttachmentDescriptor, expected: AttachmentIdentity,
+    write_chunk: Callable[[bytes, int], None], *,
+    cancelled: Callable[[], bool] | None = None,
+) -> None:
+    """Authenticate each part and call the numbered sink. Retain its output only on success."""
     _check_cancelled(cancelled)
-    return sender
+    opener = _AttachmentOpener(descriptor, expected)
+    digest = sha256()
+    count = 0
+    for index, part in enumerate(source):
+        _check_cancelled(cancelled)
+        if index >= opener.layout.chunk_count:
+            raise AttachmentError("Unexpected extra attachment part")
+        plaintext = opener.decrypt(index, part)
+        digest.update(part)
+        _check_cancelled(cancelled)
+        count = index + 1
+        write_chunk(plaintext, count)
+        _check_cancelled(cancelled)
+    _check_cancelled(cancelled)
+    if count != opener.layout.chunk_count or not compare_digest(digest.hexdigest(), descriptor.ciphertext_sha256):
+        raise AttachmentError("Attachment ciphertext completeness or digest check failed")
 
 
 def decrypt_attachment(
@@ -337,16 +379,14 @@ def decrypt_attachment(
     cancelled: Callable[[], bool] | None = None,
 ) -> None:
     """Write only authenticated chunks. Retain the destination only after this returns successfully."""
-    opener = _AttachmentOpener(descriptor, expected)
-    digest = sha256()
-    for index in range(opener.layout.chunk_count):
-        _check_cancelled(cancelled)
-        start, end = opener.layout.part_range(index)
-        part = _read_exact(source, end - start)
-        plaintext = opener.decrypt(index, part)
-        digest.update(part)
-        _check_cancelled(cancelled)
-        _write_all(destination, plaintext)
-    if source.read(1) or not compare_digest(digest.hexdigest(), descriptor.ciphertext_sha256):
-        raise AttachmentError("Attachment ciphertext completeness or digest check failed")
-    _check_cancelled(cancelled)
+    layout = descriptor.metadata.layout
+
+    def parts() -> Iterator[bytes]:
+        for index in range(layout.chunk_count):
+            start, end = layout.part_range(index)
+            yield _read_exact(source, end - start)
+        if source.read(1):
+            raise AttachmentError("Unexpected extra attachment ciphertext")
+
+    decrypt_attachment_parts(parts(), descriptor, expected, lambda chunk, _: _write_all(destination, chunk),
+                             cancelled=cancelled)

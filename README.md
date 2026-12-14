@@ -47,6 +47,7 @@ Playwright also needs Chromium's system libraries. On supported Linux distributi
 The runner starts disposable Compose projects for PostgreSQL-backed API tests and for the production HTTPS browser flows. Only the direct API test database gets a dynamically assigned loopback port. The browser tests exercise the same built app, TLS, proxy, and PostgreSQL configuration as the startup path. The root command also runs the Playwright production build smoke tests, SecurityPY, SecurityTS, Python interoperability, and all compiler checks.
 
 See the [Server guide](Server/README.md), [Python Security API](SecurityPY/README.md), and [TypeScript Security API](SecurityTS/README.md).
+The [security module parity matrix](docs/security-module-parity.md) maps the shared protocols and records the platform-specific differences.
 
 ## Garage media storage
 

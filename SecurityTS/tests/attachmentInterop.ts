@@ -14,6 +14,7 @@ const plaintext = "000180fffefd00";
 function askPython(payload: Readonly<Record<string, unknown>>): Record<string, unknown> {
   return JSON.parse(execFileSync(process.env.SECURITY_INTEROP_PYTHON ?? "python", ["-m", "SecurityTS.tests.attachment_interop"], {
     cwd: fileURLToPath(new URL("../../", import.meta.url)), input: JSON.stringify({ ...expected, ...payload }), encoding: "utf-8",
+    timeout: 10_000,
   })) as Record<string, unknown>;
 }
 

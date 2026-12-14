@@ -1,12 +1,12 @@
-import { bytesToHex } from "../../bytes.ts";
+import { bytesToHex, concatBytes } from "../../bytes.ts";
 import type { Bytes } from "../../bytes.ts";
-import { sha256 } from "../../crypto.ts";
+import { InvalidSignature, sha256, verifyEd25519 } from "../../crypto.ts";
 import { encodePythonJson } from "../../pythonJson.ts";
-import { requirePolicy } from "../../../models/groupModels/groupPolicy.ts";
+import { requireCommitter, requirePolicy } from "../../../models/groupModels/groupPolicy.ts";
 import type { GroupPolicy } from "../../../models/groupModels/groupPolicy.ts";
 import type { ManagedGroupState } from "../../../models/groupModels/managedGroupState.ts";
 import { equalKeyPackages, PublicKeyPackage } from "../../../models/keyModels/keyPackage.ts";
-import type { Commit } from "../../../models/keyModels/protocols/commit.ts";
+import type { Commit, SignedCommit } from "../../../models/keyModels/protocols/commit.ts";
 import { requirePayload } from "../../../models/keyModels/protocols/proposal.ts";
 
 export function genesisTranscriptHash(groupId: string, title: string, leafKey: Bytes, signingKey: Bytes, policy: GroupPolicy = "legacy"): Bytes {
@@ -46,4 +46,19 @@ export function encodeBody(context: Bytes, commit: Commit, invitee?: PublicKeyPa
   return encodePythonJson([
     bytesToHex(context), commit.senderLeafIndex, proposal.action, ...fields, bytesToHex(path.leafPublicKey), nodes,
   ]);
+}
+
+export function verifyCommitSignature(context: Bytes, commit: SignedCommit, signingKey: Bytes, policy: GroupPolicy): Bytes {
+  const sender = commit.senderLeafIndex;
+  if (!Number.isSafeInteger(sender) || sender < 0 || !Number.isSafeInteger(commit.epoch) || commit.epoch < 0
+      || commit.confirmationTag.length !== 32) {
+    throw new Error("Invalid Commit sender, epoch, or confirmation tag.");
+  }
+  const body = encodeBody(context, commit);
+  if (!verifyEd25519(signingKey, commit.signature, concatBytes(body, commit.confirmationTag))) {
+    throw new InvalidSignature("Invalid membership Commit signature.");
+  }
+  const proposal = commit.proposals[0]!;
+  requireCommitter(policy, sender, proposal.action, proposal.targetLeafIndex);
+  return body;
 }

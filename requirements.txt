@@ -13,5 +13,6 @@ psycopg[binary]>=3.2,<4
 # Garage S3-compatible object storage
 boto3>=1.36,<2
 
-# Verify signed public key packages using the project's crypto dependency
+# Cryptographic primitives and strict Ed25519 point validation
 cryptography==50.0.0
+PyNaCl==1.6.2

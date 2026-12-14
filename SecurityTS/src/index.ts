@@ -1,6 +1,7 @@
 export { ClientSecurity } from "./client.ts";
 export type { DecryptedMessage, EncryptedMessage, GeneratedKeyPackage, StagedCommit } from "./client.ts";
 export { ServerSecurity } from "./server.ts";
+export { decodeCommit, decodeWelcome, encodeCommit, encodeWelcome } from "./membershipWire.ts";
 export { EPOCH_MESSAGE_LIMIT, SenderRatchet } from "./models/groupModels/groupState.ts";
 export type { EpochSecrets } from "./models/groupModels/groupState.ts";
 export type { GroupPolicy } from "./models/groupModels/groupPolicy.ts";
@@ -22,7 +23,7 @@ export { MissingSenderGeneration } from "./internal/messageServices/messageServi
 export {
   ATTACHMENT_FORMAT_VERSION, DEFAULT_ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_PLAINTEXT,
   AttachmentEncryptor, AttachmentError, AttachmentLayout, decryptAttachmentBlob, decryptAttachmentChunk,
-  decryptAttachmentParts, encryptAttachmentBlob, parseAttachmentDescriptor,
+  decryptAttachmentParts, encryptAttachmentBlob, encryptAttachmentChunks, parseAttachmentDescriptor,
 } from "./internal/attachmentServices/attachmentService.ts";
 export type {
   AttachmentDescriptor, AttachmentIdentity, AttachmentMetadata, AttachmentType,

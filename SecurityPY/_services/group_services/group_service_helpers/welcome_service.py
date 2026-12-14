@@ -4,10 +4,10 @@ from hmac import compare_digest
 from json import dumps, loads
 from typing import NotRequired, TypedDict, cast
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import X25519PublicKey
 from cryptography.hazmat.primitives.hpke import AEAD, KDF, KEM, Suite
 
+from ...signatures import verify_ed25519
 from ....models.group_models.group_policy import GroupPolicy, require_policy
 from ....models.group_models.managed_group_state import ManagedGroupState
 from ....models.group_models.ratchet_tree import RatchetTree, TreeNode
@@ -117,17 +117,18 @@ class _WelcomeService:
             info=self._welcome_context(welcome.package_id, "info"),
         )
         signature, body = signed[:64], signed[64:]
-        inviter_key: Ed25519PublicKey = Ed25519PublicKey.from_public_bytes(
-            data=expected_inviter.signing_public_key
-        )
-        inviter_key.verify(signature, body)
+        verify_ed25519(expected_inviter.signing_public_key, signature, body)
         decoded = cast(object, loads(body))
-        info = cast(_WelcomeInfo, decoded)
+        if not isinstance(decoded, dict):
+            raise ValueError("Invalid Welcome group info.")
+        info = cast(_WelcomeInfo, cast(object, decoded))
         fields = cast(dict[str, object], decoded)
         policy = require_policy(fields.get("policy", "legacy"))
 
         if info["package_id"] != welcome.package_id:
             raise ValueError("Welcome package mismatch.")
+        if not isinstance(fields.get("group_id"), str) or not isinstance(fields.get("title"), str):
+            raise ValueError("Welcome group state does not match the invite.")
         if info["group_id"] in invitee.groups:
             raise ValueError("Group already exists locally.")
 
@@ -153,7 +154,7 @@ class _WelcomeService:
 
         if (
             type(info["epoch"]) is not int
-            or info["epoch"] < 1
+            or not 1 <= info["epoch"] <= 2**53 - 1
             or len(transcript) != 32
             or type(own_index) is not int
             or own_index != len(leaves) - 1
@@ -173,9 +174,9 @@ class _WelcomeService:
             package.init_private_key,
             info=self._welcome_context(welcome.package_id, "secrets"),
         )
-        if len(seed) != 32 or not compare_digest(
-            sha256(seed).hexdigest(), info["seed_hash"]
-        ):
+        seed_hash = fields.get("seed_hash")
+        if (len(seed) != 32 or not isinstance(seed_hash, str) or not seed_hash.isascii()
+                or not compare_digest(sha256(seed).hexdigest(), seed_hash)):
             raise ValueError("Welcome epoch secret does not match the signed group info.")
 
         tree: RatchetTree = self._restore_tree(leaves, info["parents"])

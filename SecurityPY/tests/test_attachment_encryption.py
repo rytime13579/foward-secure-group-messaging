@@ -1,4 +1,4 @@
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from copy import copy
 from dataclasses import replace
 from hashlib import sha256
@@ -13,7 +13,8 @@ import pytest
 
 from SecurityPY import (
     AttachmentDescriptor, AttachmentEncryptor, AttachmentError, AttachmentIdentity, AttachmentLayout, AttachmentMetadata,
-    decrypt_attachment, decrypt_attachment_chunk, encrypt_attachment, parse_attachment_descriptor,
+    decrypt_attachment, decrypt_attachment_chunk, decrypt_attachment_parts, encrypt_attachment,
+    encrypt_attachment_chunks, parse_attachment_descriptor,
 )
 from SecurityPY._services.attachment_services.attachment_service import _nonce  # pyright: ignore[reportPrivateUsage]
 from Server.services.attachment_layout import AttachmentLayout as BackendLayout
@@ -196,3 +197,52 @@ def test_deterministic_vectors() -> None:
             assert parts[0].hex() == vector["single_ciphertext"]
         desc = sender.descriptor(str(vector["storage_id"]))
         assert [decrypt_attachment_chunk(desc, meta.identity, index, part) for index, part in enumerate(parts)] == chunks
+
+
+def test_iterable_chunk_adapters_verify_completeness_and_cancel_without_read_ahead() -> None:
+    identity = metadata(CHUNK + len(PAYLOAD))
+    block = bytes(CHUNK)
+    chunks = [block, PAYLOAD]
+    encrypted: list[bytes] = []
+
+    def save(part: bytes, number: int) -> None:
+        assert number == len(encrypted) + 1
+        encrypted.append(part)
+
+    sender = encrypt_attachment_chunks(iter(chunks), identity, save)
+    descriptor = sender.descriptor(STORE)
+    consumed = 0
+
+    def check(plaintext: bytes, number: int) -> None:
+        nonlocal consumed
+        assert number == consumed + 1 and plaintext == chunks[consumed]
+        consumed += 1
+
+    decrypt_attachment_parts(iter(encrypted), descriptor, IDENTITY, check)
+    assert consumed == 2
+
+    def discard(_: bytes, _number: int) -> None:
+        pass
+
+    for incomplete in (encrypted[:1], [*encrypted, encrypted[-1]]):
+        with pytest.raises(AttachmentError):
+            decrypt_attachment_parts(iter(incomplete), descriptor, IDENTITY, discard)
+    with pytest.raises(AttachmentError):
+        _ = encrypt_attachment_chunks(iter(chunks[:1]), identity, discard)
+    with pytest.raises(AttachmentError):
+        _ = encrypt_attachment_chunks(iter([*chunks, b""]), identity, discard)
+
+    def no_read_ahead(first: bytes) -> Iterator[bytes]:
+        yield first
+        pytest.fail("Cancellation must stop the source before the next read")
+
+    def cancel(_: bytes, _part: int) -> None:
+        nonlocal cancelled
+        cancelled = True
+
+    cancelled = False
+    with pytest.raises(InterruptedError):
+        _ = encrypt_attachment_chunks(no_read_ahead(block), identity, cancel, cancelled=lambda: cancelled)
+    cancelled = False
+    with pytest.raises(InterruptedError):
+        decrypt_attachment_parts(no_read_ahead(encrypted[0]), descriptor, IDENTITY, cancel, cancelled=lambda: cancelled)

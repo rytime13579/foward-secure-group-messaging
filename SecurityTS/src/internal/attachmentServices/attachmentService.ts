@@ -241,24 +241,42 @@ export class AttachmentEncryptor {
 
 type PartSink = (part: Uint8Array, partNumber: number) => void | Promise<void>;
 
+/** Encrypt one plaintext chunk per iteration. The caller retains emitted ciphertext for retries. */
+export async function encryptAttachmentChunks(
+  source: Iterable<Uint8Array> | AsyncIterable<Uint8Array>, input: AttachmentMetadata,
+  writePart: PartSink, signal?: AbortSignal,
+): Promise<AttachmentEncryptor> {
+  signal?.throwIfAborted();
+  const layout = new AttachmentLayout(input.plaintext_bytes, input.chunk_bytes);
+  const sender = new AttachmentEncryptor(input);
+  let index = 0;
+  for await (const plaintext of source) {
+    signal?.throwIfAborted();
+    if (index >= layout.chunkCount) throw new AttachmentError("Unexpected extra plaintext chunk");
+    const part = await sender.encryptChunk(plaintext);
+    signal?.throwIfAborted();
+    await writePart(part, ++index);
+    signal?.throwIfAborted();
+  }
+  signal?.throwIfAborted();
+  sender.finish();
+  return sender;
+}
+
 export async function encryptAttachmentBlob(
   source: Blob, input: AttachmentMetadata, writePart: PartSink, signal?: AbortSignal,
 ): Promise<AttachmentEncryptor> {
   signal?.throwIfAborted();
   const layout = new AttachmentLayout(input.plaintext_bytes, input.chunk_bytes);
   if (source.size !== layout.plaintextBytes) throw new AttachmentError("Incorrect plaintext size");
-  const sender = new AttachmentEncryptor(input);
-  for (let index = 0; index < layout.chunkCount; index++) {
-    signal?.throwIfAborted();
-    const start = index * layout.chunkBytes;
-    const plaintext = await source.slice(start, start + layout.plaintextPartBytes(index)).arrayBuffer();
-    signal?.throwIfAborted();
-    const part = await sender.encryptChunk(new Uint8Array(plaintext));
-    signal?.throwIfAborted();
-    await writePart(part, index + 1);
+  async function* chunks(): AsyncGenerator<Uint8Array> {
+    for (let index = 0; index < layout.chunkCount; index++) {
+      signal?.throwIfAborted();
+      const start = index * layout.chunkBytes;
+      yield new Uint8Array(await source.slice(start, start + layout.plaintextPartBytes(index)).arrayBuffer());
+    }
   }
-  signal?.throwIfAborted();
-  return sender;
+  return encryptAttachmentChunks(chunks(), input, writePart, signal);
 }
 
 class AttachmentOpener {
