@@ -97,6 +97,11 @@ export interface Invitation {
   committer_user_id?: string;
   committer_signing_public_key_b64?: string;
 }
+export interface AttachmentSendOptions extends AttachmentTransferOptions {
+  onDraft?: (id: string) => void;
+  onPublishing?: () => void;
+}
+
 interface AttachmentDraft {
   id: string;
   groupId: string;
@@ -574,8 +579,12 @@ export class GroupChat {
     });
   }
 
+  attachmentLimits(groupId: string, signal?: AbortSignal) {
+    return this.attachments.limits(groupId, signal);
+  }
+
   async sendAttachments(
-    groupId: string, text: string, files: readonly File[], options: AttachmentTransferOptions = {},
+    groupId: string, text: string, files: readonly File[], options: AttachmentSendOptions = {},
   ): Promise<string> {
     const id = crypto.randomUUID();
     await this.withDraftLock(id, async () => {
@@ -584,6 +593,7 @@ export class GroupChat {
         (data.attachmentDrafts ??= []).push({ id, groupId, text });
         await save();
       });
+      options.onDraft?.(id);
       // Browser storage and upload work happen outside the group ratchet lock.
       let staged: StagedAttachment[];
       try {
@@ -601,12 +611,14 @@ export class GroupChat {
     return id;
   }
 
-  pendingAttachmentSends(groupId: string): Promise<{ id: string; text: string; ready: boolean }[]> {
+  pendingAttachmentSends(groupId: string) {
     return this.run(async (data) => (data.attachmentDrafts ?? []).filter((draft) => draft.groupId === groupId)
-      .map(({ id, text, staged }) => ({ id, text, ready: staged !== undefined })));
+      .map(({ id, text, staged }) => ({ id, text, ready: staged !== undefined,
+        files: staged?.map(({ encryption }) => ({ name: encryption.filename, size: encryption.plaintext_bytes })) ?? [],
+      })));
   }
 
-  async resumeAttachmentSend(id: string, options: AttachmentTransferOptions = {}): Promise<void> {
+  async resumeAttachmentSend(id: string, options: AttachmentSendOptions = {}): Promise<void> {
     await this.withDraftLock(id, () => this.finishAttachmentSend(id, options));
   }
 
@@ -668,10 +680,13 @@ export class GroupChat {
     });
   }
 
-  private async finishAttachmentSend(id: string, options: AttachmentTransferOptions): Promise<void> {
+  private async finishAttachmentSend(id: string, options: AttachmentSendOptions): Promise<void> {
     const draft = await this.getUnpublishedDraft(id);
     if (!draft) {
-      await this.removeDraft(id);
+      const accepted = await this.run(async (data) => data.groups.some((group) =>
+        group.history.some((entry) => entry.id === id && entry.index !== null)));
+      if (!accepted) throw new Error("This attachment draft is unavailable.");
+      await this.removeDraft(id).catch(() => {});
       return;
     }
     if (!draft.staged) throw new Error("Local staging was interrupted. Cancel this draft and select the files again.");
@@ -692,6 +707,7 @@ export class GroupChat {
       const prior = group.history.find((item) => item.id === id);
       if (prior && prior.index !== null) return;
       options.signal?.throwIfAborted();
+      options.onPublishing?.();
       await this.sendContent(group, { text: draft.text, attachments }, save, id, prior);
     });
     // Publication is already durable. Any local file removal failure can be retried on the next sync.
@@ -753,7 +769,8 @@ export class GroupChat {
       throw new Error(hasAttachments ? "The attachment message was not accepted. Resume or cancel the draft."
         : "The epoch stopped accepting messages before this send. Sync to recover it.");
     }
-    await this.syncGroup(group, save);
+    // Attachment sends report the archive receipt before any follow-up rotation request.
+    if (!hasAttachments) await this.syncGroup(group, save);
   }
 
   sync(): Promise<ChatView> {

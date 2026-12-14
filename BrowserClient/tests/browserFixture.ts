@@ -7,6 +7,7 @@ export const testOrigin = "http://localhost";
 export async function browserBundle(entry: string, root = new URL("../", import.meta.url)): Promise<string> {
   const result = await build({
     root: fileURLToPath(root), configFile: false, logLevel: "error",
+    define: { "process.env.NODE_ENV": JSON.stringify("production") },
     build: { target: "es2022", write: false, lib: { entry, formats: ["es"] } },
   });
   const bundle = Array.isArray(result) ? result[0] : result;

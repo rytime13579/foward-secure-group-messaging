@@ -5,7 +5,7 @@ import {
 import type { AttachmentDescriptor } from "discord2-security-ts";
 import { BrowserAuthError, request } from "./browserAuth";
 
-interface AttachmentLimits {
+export interface AttachmentLimits {
   format_version: number;
   chunk_bytes: number;
   max_plaintext_bytes: number;
@@ -111,11 +111,16 @@ export class AttachmentClient {
     return root.getDirectoryHandle("d2-media-" + this.deviceId, { create });
   }
 
+  async limits(groupId: string, signal?: AbortSignal): Promise<AttachmentLimits> {
+    const limits = await request<AttachmentLimits>(attachmentPath(groupId), "GET", undefined, signal);
+    if (limits.format_version !== ATTACHMENT_FORMAT_VERSION) throw new Error("Unsupported attachment upload format.");
+    return limits;
+  }
+
   async stage(
     groupId: string, draftId: string, files: readonly File[], options: AttachmentTransferOptions,
   ): Promise<StagedAttachment[]> {
-    const limits = await request<AttachmentLimits>(attachmentPath(groupId), "GET", undefined, options.signal);
-    if (limits.format_version !== ATTACHMENT_FORMAT_VERSION) throw new Error("Unsupported attachment upload format.");
+    const limits = await this.limits(groupId, options.signal);
     if (!files.length || files.length > limits.max_per_message
         || files.some(({ size }) => size < 1 || size > limits.max_plaintext_bytes)
         || files.reduce((sum, { size }) => sum + size, 0) > limits.max_message_plaintext_bytes) {
@@ -185,6 +190,7 @@ export class AttachmentClient {
           options.signal?.throwIfAborted();
           const [start, end] = layout.partRange(index);
           if (accepted.get(index + 1) !== end - start) {
+            options.onProgress?.({ phase: "uploading", fileIndex, bytes: start, totalBytes: layout.ciphertextBytes });
             const response = await binaryRequest(path + "/parts/" + (index + 1), {
               method: "PUT", headers: { "X-Chat-CSRF": "1", "Content-Type": "application/octet-stream" },
               body: wire.slice(start, end), ...signalOption(options.signal),
