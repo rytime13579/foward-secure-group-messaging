@@ -45,3 +45,28 @@ Playwright also needs Chromium's system libraries. On supported Linux distributi
 The runner starts disposable Compose projects for PostgreSQL-backed API tests and for the production HTTPS browser flows. Only the direct API test database gets a dynamically assigned loopback port. The browser tests exercise the same built app, TLS, proxy, and PostgreSQL configuration as the startup path. The root command also runs the Playwright production build smoke tests, SecurityPY, SecurityTS, Python interoperability, and all compiler checks.
 
 See the [Server guide](Server/README.md), [Python Security API](SecurityPY/README.md), and [TypeScript Security API](SecurityTS/README.md).
+
+## Garage media storage
+
+Set the following variables in the repository’s `.env` for Compose or export them when using the Python backend directly.
+
+| Variable | Value |
+| --- | --- |
+| `MEDIA_STORAGE_ENDPOINT` | The Garage S3 API endpoint, including `http://` or `https://` and the port if needed |
+| `MEDIA_STORAGE_REGION` | The signing region configured in Garage |
+| `MEDIA_STORAGE_BUCKET` | The name of an existing bucket |
+| `MEDIA_STORAGE_ACCESS_KEY` | The Garage S3 access key ID |
+| `MEDIA_STORAGE_SECRET_KEY` | The matching Garage S3 secret key |
+
+Use a dedicated private development bucket and a key with read and write permissions for that bucket. Designate the bucket for live testing by giving its name a dot- or hyphen-delimited `dev`, `development`, `test`, or `testing` label, such as `chat-media-dev`. Names with a `prod` or `production` label are rejected before the suite contacts Garage. Use the LAN endpoint from a development machine and the WireGuard-reachable endpoint from the application server.
+
+After installing the test dependencies above, run the offline and live suites independently with these commands.
+
+```sh
+python -m pytest -q Server/tests/test_media_storage.py
+python -m pytest -q --no-showlocals Server/tests/media_server_integration.py
+```
+
+The live suite reads the five media settings from `.env`. Exported variables override individual values. To run it alongside the full test suite, use `python run_all_tests.py --with-media-server`. The default runner includes the offline tests and reports the live suite as skipped. With live testing enabled, missing or invalid settings, inaccessible storage, or any test failure makes the runner exit nonzero. The backend and offline tests can run without Garage, and the storage client uses bounded timeouts and retries when called.
+
+The live suite writes a small synthetic binary object at `integration-tests/<random-uuid>/test.bin`, checks that anonymous access is denied, and verifies deletion. Fixture cleanup runs after assertion failures and only deletes the generated object if its contents match this run’s payload. Cleanup failures report the temporary key.

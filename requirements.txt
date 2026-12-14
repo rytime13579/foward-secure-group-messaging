@@ -10,5 +10,8 @@ SQLAlchemy>=2.0,<2.1
 alembic>=1.14,<2
 psycopg[binary]>=3.2,<4
 
+# Garage S3-compatible object storage
+boto3>=1.36,<2
+
 # Verify signed public key packages using the project's crypto dependency
 cryptography==50.0.0

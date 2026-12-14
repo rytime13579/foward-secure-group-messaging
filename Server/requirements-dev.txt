@@ -1,3 +1,5 @@
 -r ../requirements.txt
 pytest>=8,<10
 httpx2>=2.16.2,<3
+boto3-stubs[s3]>=1.36,<2
+python-dotenv>=1,<2

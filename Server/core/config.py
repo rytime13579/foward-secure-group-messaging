@@ -1,8 +1,12 @@
+import os
+import re
+from collections.abc import Mapping
 from functools import lru_cache
+from ipaddress import IPv6Address
 from typing import ClassVar
 from urllib.parse import urlsplit
 
-from pydantic import Field, SecretStr, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -58,3 +62,101 @@ def get_settings() -> Settings:
 
     # Raise outside the handler so the original inputs cannot enter a traceback.
     raise ValueError("Invalid SERVER_DATABASE_URL, SERVER_PUBLIC_SIGNUP_ENABLED, or SERVER_BROWSER_ORIGIN")
+
+
+MEDIA_STORAGE_VARIABLES = {
+    "endpoint": "MEDIA_STORAGE_ENDPOINT",
+    "region": "MEDIA_STORAGE_REGION",
+    "bucket": "MEDIA_STORAGE_BUCKET",
+    "access_key": "MEDIA_STORAGE_ACCESS_KEY",
+    "secret_key": "MEDIA_STORAGE_SECRET_KEY",
+}
+
+
+class MediaStorageSettings(BaseModel):
+    model_config: ClassVar[ConfigDict] = ConfigDict(frozen=True, hide_input_in_errors=True)
+
+    endpoint: str
+    region: str
+    bucket: str
+    access_key: SecretStr
+    secret_key: SecretStr
+
+    @field_validator("endpoint")
+    @classmethod
+    def validate_endpoint(cls, value: str) -> str:
+        try:
+            url = urlsplit(value)
+            host = url.hostname
+            if host and ":" in host:
+                _ = IPv6Address(host)
+                authority = re.escape(f"[{host}]")
+            elif not host or len(host) > 253 or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.removesuffix(".").split(".")
+            ):
+                raise ValueError
+            else:
+                authority = re.escape(host)
+            if (
+                url.scheme not in {"http", "https"} or url.port == 0
+                or not re.fullmatch(rf"{authority}(?::[0-9]+)?", url.netloc, re.IGNORECASE)
+                or not value.isascii() or any(char.isspace() or ord(char) < 32 for char in value)
+                or any(char in value for char in "?#\\\x7f")
+            ):
+                raise ValueError
+        except ValueError:
+            pass
+        else:
+            return value.rstrip("/")
+        raise ValueError("Expected an HTTP or HTTPS S3 endpoint without user information, query, or fragment")
+
+    @field_validator("region")
+    @classmethod
+    def validate_region(cls, value: str) -> str:
+        if not re.fullmatch(r"[a-z0-9]+(?:-[a-z0-9]+)*", value):
+            raise ValueError("Expected a lowercase S3 signing region")
+        return value
+
+    @field_validator("bucket")
+    @classmethod
+    def validate_bucket(cls, value: str) -> str:
+        if (
+            not re.fullmatch(r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", value)
+            or ".." in value or re.fullmatch(r"(?:[0-9]+\.){3}[0-9]+", value)
+        ):
+            raise ValueError("Expected an S3 bucket name")
+        return value
+
+    @field_validator("access_key")
+    @classmethod
+    def validate_access_key(cls, value: SecretStr) -> SecretStr:
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", value.get_secret_value()):
+            raise ValueError("Expected an S3 access key ID")
+        return value
+
+    @field_validator("secret_key")
+    @classmethod
+    def validate_credentials(cls, value: SecretStr) -> SecretStr:
+        if not re.fullmatch(r"[!-~]+", value.get_secret_value()):
+            raise ValueError("Expected a nonempty credential without whitespace")
+        return value
+
+
+def get_media_storage_settings(environ: Mapping[str, str] | None = None) -> MediaStorageSettings | None:
+    source = os.environ if environ is None else environ
+    if not any(source.get(name) for name in MEDIA_STORAGE_VARIABLES.values()):
+        return None
+
+    try:
+        return MediaStorageSettings.model_validate({
+            field: SecretStr(source[name]) if field in {"access_key", "secret_key"} else source[name]
+            for field, name in MEDIA_STORAGE_VARIABLES.items() if name in source
+        })
+    except ValidationError as error:
+        fields = ", ".join(
+            MEDIA_STORAGE_VARIABLES[str(issue["loc"][0])]
+            for issue in error.errors(include_url=False, include_context=False, include_input=False)
+        )
+
+    raise ValueError(f"Missing or invalid media storage configuration for {fields}")

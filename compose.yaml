@@ -3,7 +3,7 @@ x-server: &server
     context: .
     dockerfile: Server/Dockerfile
   image: ${COMPOSE_PROJECT_NAME:-group-chat}-server:local
-  environment:
+  environment: &server-environment
     SERVER_DATABASE_URL: postgresql+psycopg://chat_demo_app:${CHAT_APP_PASSWORD:?Set a URL-safe application password}@db:5432/chat_demo
     SERVER_PUBLIC_SIGNUP_ENABLED: ${SERVER_PUBLIC_SIGNUP_ENABLED:-false}
     SERVER_BROWSER_ORIGIN: ${SERVER_BROWSER_ORIGIN:-https://localhost:8443}
@@ -33,6 +33,13 @@ services:
 
   api:
     <<: *server
+    environment:
+      <<: *server-environment
+      MEDIA_STORAGE_ENDPOINT: ${MEDIA_STORAGE_ENDPOINT:-}
+      MEDIA_STORAGE_REGION: ${MEDIA_STORAGE_REGION:-}
+      MEDIA_STORAGE_BUCKET: ${MEDIA_STORAGE_BUCKET:-}
+      MEDIA_STORAGE_ACCESS_KEY: ${MEDIA_STORAGE_ACCESS_KEY:-}
+      MEDIA_STORAGE_SECRET_KEY: ${MEDIA_STORAGE_SECRET_KEY:-}
     depends_on:
       migrate:
         condition: service_completed_successfully
