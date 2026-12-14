@@ -16,13 +16,15 @@ Install Docker with Linux containers and Docker Compose 2.24.4 or newer. Run the
 3. For the default loopback endpoint, export Caddy's local root certificate and import it as a trusted authority in the browser or operating system on this machine. Use the trust store for the browser profiles that will open the app.
 
    ```sh
-   docker compose cp web:/data/caddy/pki/authorities/local/root.crt ./group-chat-local-ca.crt
+   python get_ca_certificate.py
    curl --cacert ./group-chat-local-ca.crt --fail https://localhost:8443/openapi.json
    ```
 
 4. Open [https://localhost:8443](https://localhost:8443) and create an account. Use separate browser profiles for distinct devices. See the [BrowserClient guide](BrowserClient/README.md) for invitations, encrypted history, and recovery.
 
 Caddy serves the browser and proxies FastAPI and both WebSockets through the same origin. PostgreSQL and FastAPI have no host port bindings. The API documentation is at [https://localhost:8443/docs](https://localhost:8443/docs). Use `docker compose stop` to stop the stack. Keep the named volumes to retain the database and Caddy's certificates.
+
+`get_ca_certificate.py` requires Python with the dependencies in `requirements.txt`, Docker Compose, and the running `web` service with local HTTPS. You can invoke it by absolute path from any working directory. It validates the public root CA, saves `group-chat-local-ca.crt` in the repository root, and prints the certificate's UTC expiration and SHA-256 fingerprint. Rerun it after Caddy's local CA changes to retrieve the new certificate. The utility leaves Caddy's CA and all trust stores untouched. To establish browser trust, import the certificate into the operating system's trust store or Firefox's Authorities store, depending on the browser and profile.
 
 For a public site, set `BROWSER_SITE` to its DNS hostname, `BROWSER_BIND_ADDRESS=0.0.0.0`, `BROWSER_HTTPS_PORT=443`, and `SERVER_BROWSER_ORIGIN=https://<hostname>` in `.env`. Point the hostname to the host and allow inbound TCP 443 for Caddy's automatic public TLS certificates. The origin must match the address in the browser exactly. To close public signup once users are registered, set `SERVER_PUBLIC_SIGNUP_ENABLED=false` and run `docker compose up -d --wait`.
 

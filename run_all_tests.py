@@ -34,6 +34,7 @@ NPM_DEPS = tuple(f"{name} dependency installation" for name in NPM_PACKAGES)
 CHROMIUM = "Configured Chromium executable"
 PLAYWRIGHT = "Playwright Chromium installation"
 MEDIA_OFFLINE = "Offline media storage tests"
+LOCAL_CA = "Local Caddy CA retrieval tests"
 MEDIA_LIVE = "Media server integration tests"
 MEDIA_BROWSER = "BrowserClient integration with development Garage"
 SECURITY_PY = "SecurityPY tests"
@@ -55,7 +56,7 @@ WEB_CHECKS = (
     ("SecurityTS browser TypeScript", ("run", "typecheck:browser"), "SecurityTS"),
 )
 CHECKS = (
-    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, MEDIA_OFFLINE, MEDIA_LIVE, MEDIA_BROWSER,
+    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, LOCAL_CA, MEDIA_OFFLINE, MEDIA_LIVE, MEDIA_BROWSER,
     SECURITY_PY, COMPOSE_VERSION, POSTGRES_START,
     POSTGRES_PORT, POSTGRES_CREATE, POSTGRES, POSTGRES_CLEANUP, POSTGRES_FALLBACK, HTTPS,
     *(label for label, _, _ in WEB_CHECKS), BASEDPYRIGHT,
@@ -367,7 +368,10 @@ def run_tests(options: Options, report: Report) -> int:
         report.block_remaining(f"{PYTHON_DEPS} failed", except_checks=(POSTGRES_CLEANUP, POSTGRES_FALLBACK))
         return 1
 
-    results = [check(MEDIA_OFFLINE, [*PYTEST, *MEDIA_OFFLINE_SUITES], env, report)]
+    results = [
+        check(LOCAL_CA, [*PYTEST, "tests/test_get_ca_certificate.py"], env, report),
+        check(MEDIA_OFFLINE, [*PYTEST, *MEDIA_OFFLINE_SUITES], env, report),
+    ]
     if options.with_media_server:
         results.append(check(
             MEDIA_LIVE, [*PYTEST, "--no-showlocals", "Server/tests/media_server_integration.py"],
