@@ -1,5 +1,11 @@
 """Supported Python imports for the group chat protocol."""
 
+from ._services.attachment_services.attachment_service import (
+    ATTACHMENT_FORMAT_VERSION, DEFAULT_ATTACHMENT_CHUNK_BYTES, MAX_ATTACHMENT_PLAINTEXT,
+    AttachmentDescriptor, AttachmentEncryptor, AttachmentError, AttachmentIdentity, AttachmentLayout,
+    AttachmentMetadata, AttachmentType, decrypt_attachment, decrypt_attachment_chunk, encrypt_attachment,
+    parse_attachment_descriptor,
+)
 from ._services.group_services.group_service_helpers.group_state_codec import decode_epoch_zero, encode_epoch_zero
 from .client import ClientSecurity, DecryptedMessage, EncryptedMessage, GeneratedKeyPackage, MissingSenderGeneration
 from .client import StagedCommit, TrustedIdentity
@@ -18,6 +24,20 @@ from .models.key_models.protocols.welcome import Welcome, WelcomeContext
 from .server import ServerSecurity
 
 __all__ = [
+    "ATTACHMENT_FORMAT_VERSION",
+    "DEFAULT_ATTACHMENT_CHUNK_BYTES",
+    "MAX_ATTACHMENT_PLAINTEXT",
+    "AttachmentDescriptor",
+    "AttachmentEncryptor",
+    "AttachmentError",
+    "AttachmentIdentity",
+    "AttachmentLayout",
+    "AttachmentMetadata",
+    "AttachmentType",
+    "decrypt_attachment",
+    "decrypt_attachment_chunk",
+    "encrypt_attachment",
+    "parse_attachment_descriptor",
     "AddMemberResult",
     "ApplicationMessage",
     "ClientSecurity",

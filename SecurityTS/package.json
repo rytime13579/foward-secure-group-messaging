@@ -6,7 +6,7 @@
   "exports": "./src/index.ts",
   "scripts": {
     "test": "node --test \"tests/*.test.ts\"",
-    "test:interop": "node --test tests/apiInterop.ts",
+    "test:interop": "node --test tests/apiInterop.ts tests/attachmentInterop.ts",
     "typecheck": "tsc --noEmit --pretty false",
     "typecheck:browser": "tsc -p tsconfig.browser.json --pretty false"
   },
