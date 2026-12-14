@@ -22,8 +22,8 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
 PYTEST = (sys.executable, "-m", "pytest", "-q", "-ra")
-MEDIA_OFFLINE_SUITE = "Server/tests/test_media_storage.py"
-DATABASE_SUITES = ("Server/tests", f"--ignore={MEDIA_OFFLINE_SUITE}")
+MEDIA_OFFLINE_SUITES = ("Server/tests/test_media_storage.py", "Server/tests/test_attachment_configuration.py")
+DATABASE_SUITES = ("Server/tests", *(f"--ignore={suite}" for suite in MEDIA_OFFLINE_SUITES))
 BROWSER_INTEGRATION_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
 
 
@@ -352,7 +352,7 @@ def run_tests(options: Options, report: Report) -> int:
         report.results[MEDIA_LIVE] = Result("skipped", "enable with --with-media-server")
 
     media_env = {name: value for name, value in os.environ.items() if name.startswith("MEDIA_STORAGE_")}
-    env = {name: value for name, value in os.environ.items() if name not in media_env}
+    env = {name: value for name, value in os.environ.items() if name not in media_env and not name.startswith("MEDIA_ATTACHMENT_")}
     env["RUN_POSTGRES_TESTS"] = "0"
     _ = env.setdefault("PYTHONUNBUFFERED", "1")
     for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED",
@@ -365,7 +365,7 @@ def run_tests(options: Options, report: Report) -> int:
         report.block_remaining(f"{PYTHON_DEPS} failed", except_checks=(POSTGRES_CLEANUP, POSTGRES_FALLBACK))
         return 1
 
-    results = [check(MEDIA_OFFLINE, [*PYTEST, MEDIA_OFFLINE_SUITE], env, report)]
+    results = [check(MEDIA_OFFLINE, [*PYTEST, *MEDIA_OFFLINE_SUITES], env, report)]
     if options.with_media_server:
         results.append(check(
             MEDIA_LIVE, [*PYTEST, "--no-showlocals", "Server/tests/media_server_integration.py"],

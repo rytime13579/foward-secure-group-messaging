@@ -112,3 +112,55 @@ def test_private_binary_object_round_trip(
     assert not storage.exists(key)
     with pytest.raises(MediaStorageObjectMissing):
         _ = storage.download(key)
+
+
+def test_multipart_round_trip_and_range(storage: MediaStorage) -> None:
+    storage.check_bucket()
+    attachment_id = str(uuid4())
+    key = f"integration-tests/{attachment_id}/multipart.bin"
+    first = b"\x00" * (5 * 1024 * 1024)
+    last = b"\x01Garage multipart\xff"
+    try:
+        upload_id = storage.initiate_multipart(key, attachment_id)
+        assert upload_id in storage.multipart_ids(key)
+        etag2 = storage.upload_part(key, upload_id, 2, last)
+        etag1 = storage.upload_part(key, upload_id, 1, first)
+        storage.complete_multipart(key, upload_id, [(1, etag1), (2, etag2)])
+        meta = storage.metadata(key)
+        assert meta.size == len(first) + len(last)
+        assert meta.metadata["attachment-id"] == attachment_id
+        with closing(storage.open_download(key)) as download:
+            offset = 0
+            while block := download.read():
+                expected = first[offset:offset + len(block)] + last[max(0, offset - len(first)):
+                                                                    max(0, offset - len(first) + len(block))]
+                assert block == expected
+                offset += len(block)
+            assert offset == meta.size
+        with closing(storage.open_download(key, (len(first) - 1, len(first) + 1))) as download:
+            assert download.content_range == f"bytes {len(first) - 1}-{len(first) + 1}/{meta.size}"
+            assert download.read() == b"\x00" + last[:2]
+            assert not download.read()
+    finally:
+        for pending_id in storage.multipart_ids(key):
+            storage.abort_multipart(key, pending_id)
+        if storage.exists(key):
+            if storage.metadata(key).metadata.get("attachment-id") == attachment_id:
+                storage.delete(key)
+            assert not storage.exists(key)
+
+
+def test_abort_partial_multipart(storage: MediaStorage) -> None:
+    storage.check_bucket()
+    attachment_id = str(uuid4())
+    key = f"integration-tests/{attachment_id}/aborted.bin"
+    try:
+        upload_id = storage.initiate_multipart(key, attachment_id)
+        _ = storage.upload_part(key, upload_id, 1, b"partial test data")
+        storage.abort_multipart(key, upload_id)
+        storage.abort_multipart(key, upload_id)
+        assert not storage.multipart_ids(key)
+        assert not storage.exists(key)
+    finally:
+        for pending_id in storage.multipart_ids(key):
+            storage.abort_multipart(key, pending_id)
