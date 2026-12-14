@@ -235,3 +235,66 @@ def test_sdk_wire_logs_are_suppressed(storage: MediaStorage, caplog: pytest.LogC
     logger.debug("unrelated SDK call")
     assert MEDIA_ENV["MEDIA_STORAGE_ACCESS_KEY"] not in caplog.text
     assert "unrelated SDK call" in caplog.text
+
+
+def test_multipart_and_stream_operations(storage: MediaStorage) -> None:
+    identifier = "synthetic-attachment"
+    upload = dict(OBJECT, UploadId="upload")
+    data = b"x" * 12
+    raw = BytesIO(data)
+    byte_range = "bytes=4-15"
+    with Stubber(storage._client) as stub:  # pyright: ignore[reportPrivateUsage]
+        stub.add_response("create_multipart_upload", {"UploadId": "upload"}, dict(
+            OBJECT, ContentType="application/octet-stream", Metadata={"attachment-id": identifier},
+        ))
+        stub.add_response("list_multipart_uploads", {"Uploads": [
+            {"Key": OBJECT["Key"], "UploadId": "upload"}, {"Key": OBJECT["Key"] + "-other", "UploadId": "other"},
+        ]}, dict(BUCKET, Prefix=OBJECT["Key"]))
+        stub.add_response("upload_part", {"ETag": '"part"'}, dict(upload, PartNumber=1, ContentLength=12, Body=data))
+        stub.add_response("complete_multipart_upload", {}, dict(
+            upload, MultipartUpload={"Parts": [{"PartNumber": 1, "ETag": '"part"'}]},
+        ))
+        stub.add_response("head_object", {"ContentLength": 20, "Metadata": {"attachment-id": identifier}}, OBJECT)
+        stub.add_response("get_object", {
+            "Body": StreamingBody(raw, len(data)), "ContentRange": "bytes 4-15/20", "ContentLength": 12,
+        }, dict(OBJECT, Range=byte_range))
+        stub.add_client_error("abort_multipart_upload", "NoSuchUpload", http_status_code=404, expected_params=upload)
+        key = OBJECT["Key"]
+        upload_id = storage.initiate_multipart(key, identifier)
+        assert storage.multipart_ids(key) == [upload_id]
+        etag = storage.upload_part(key, upload_id, 1, data)
+        storage.complete_multipart(key, upload_id, [(1, etag)])
+        meta = storage.metadata(key)
+        assert meta.size == 20 and meta.metadata["attachment-id"] == identifier
+        stream = storage.open_download(key, (4, 15))
+        try:
+            assert stream.content_range == "bytes 4-15/20"
+            assert stream.read() == data
+            assert not stream.read()
+        finally:
+            stream.close()
+        assert raw.closed
+        storage.abort_multipart(key, upload_id)
+        stub.assert_no_pending_responses()
+
+
+def test_bounded_reads_and_invalid_storage_requests(storage: MediaStorage) -> None:
+    key = OBJECT["Key"]
+    with pytest.raises(ValueError):
+        _ = storage.upload_part(key, "upload", 0, b"x")
+    with pytest.raises(ValueError):
+        _ = storage.open_download(key, (0, 50 * 1024 * 1024))
+    raw = BytesIO(b"x" * (300 * 1024))
+    with Stubber(storage._client) as stub:  # pyright: ignore[reportPrivateUsage]
+        stub.add_response("get_object", {
+            "Body": StreamingBody(raw, len(raw.getbuffer())), "ContentLength": len(raw.getbuffer()),
+        }, OBJECT)
+        stream = storage.open_download(key)
+        try:
+            assert raw.tell() == 0
+            assert len(stream.read()) == 256 * 1024
+            assert raw.tell() == 256 * 1024
+            assert len(stream.read()) == 44 * 1024
+        finally:
+            stream.close()
+        assert raw.closed

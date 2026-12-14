@@ -3,10 +3,10 @@ import re
 from collections.abc import Mapping
 from functools import lru_cache
 from ipaddress import IPv6Address
-from typing import ClassVar
+from typing import ClassVar, Self
 from urllib.parse import urlsplit
 
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict, SettingsError
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import ArgumentError
@@ -160,3 +160,39 @@ def get_media_storage_settings(environ: Mapping[str, str] | None = None) -> Medi
         )
 
     raise ValueError(f"Missing or invalid media storage configuration for {fields}")
+
+
+MIB = 1024 * 1024
+S3_MAX_PARTS = 10_000
+MAX_ATTACHMENT_CHUNK = 32 * MIB
+
+
+class AttachmentSettings(BaseSettings):
+    model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
+        env_prefix="MEDIA_ATTACHMENT_", frozen=True, hide_input_in_errors=True,
+    )
+
+    max_plaintext_bytes: int = Field(default=5_000_000_000, ge=1, le=5_000_000_000)
+    max_message_plaintext_bytes: int = Field(default=5_000_000_000, ge=1, le=2**63 - 1)
+    max_per_message: int = Field(default=5, ge=1, le=100)
+    lifetime_seconds: int = Field(default=86400, ge=1, le=30 * 86400)
+    device_uploads: int = Field(default=2, ge=1, le=100)
+    chunk_bytes: int = Field(default=8 * MIB, ge=5 * MIB, le=MAX_ATTACHMENT_CHUNK)
+    account_storage_bytes: int = Field(default=50_000_000_000, ge=1, le=2**63 - 1)
+    account_pending_bytes: int = Field(default=12_000_000_000, ge=1, le=2**63 - 1)
+    account_pending_count: int = Field(default=20, ge=1, le=1000)
+    account_requests_per_minute: int = Field(default=240, ge=1, le=100_000)
+    transfers_per_process: int = Field(default=8, ge=1, le=32)
+    body_timeout_seconds: int = Field(default=120, ge=1, le=3600)
+    max_range_bytes: int = Field(default=32 * MIB, ge=1, le=MAX_ATTACHMENT_CHUNK + 52)
+
+    @model_validator(mode="after")
+    def validate_quotas(self) -> Self:
+        if self.account_pending_bytes > self.account_storage_bytes:
+            raise ValueError("Pending bytes must fit within account storage bytes")
+        return self
+
+
+@lru_cache(maxsize=1)
+def get_attachment_settings() -> AttachmentSettings:
+    return AttachmentSettings()
