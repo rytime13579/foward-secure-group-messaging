@@ -18,29 +18,32 @@ from Server.core.config import MEDIA_STORAGE_VARIABLES, MediaStorageSettings, ge
 from Server.services.media_storage import MediaStorage, MediaStorageAccessError, MediaStorageError, MediaStorageObjectMissing
 
 
-@pytest.fixture(scope="module")
-def settings() -> MediaStorageSettings:
+def development_media_environment() -> tuple[dict[str, str], MediaStorageSettings]:
     repo_env = Path(__file__).resolve().parents[2] / ".env"
     file_values = dotenv_values(repo_env, interpolate=False)
     media_env = {
         name: os.environ.get(name, file_values.get(name) or "")
         for name in MEDIA_STORAGE_VARIABLES.values()
     }
-    try:
-        config = get_media_storage_settings(media_env)
-    except ValueError as error:
-        pytest.fail(str(error), pytrace=False)
+    config = get_media_storage_settings(media_env)
     if config is None:
-        pytest.fail("Live media tests require all five MEDIA_STORAGE_* settings", pytrace=False)
+        raise ValueError("Live media tests require all five MEDIA_STORAGE_* settings")
 
     bucket_labels = set(re.split(r"[.-]", config.bucket))
     if (
         not bucket_labels.intersection({"dev", "development", "test", "testing"})
         or bucket_labels.intersection({"prod", "production"})
     ):
-        pytest.fail("Live media tests require a dedicated bucket named with a dev, development, test, or testing label",
-                    pytrace=False)
-    return config
+        raise ValueError("Live media tests require a dedicated development or testing bucket")
+    return media_env, config
+
+
+@pytest.fixture(scope="module")
+def settings() -> MediaStorageSettings:
+    try:
+        return development_media_environment()[1]
+    except ValueError as error:
+        pytest.fail(str(error), pytrace=False)
 
 
 @pytest.fixture(scope="module")

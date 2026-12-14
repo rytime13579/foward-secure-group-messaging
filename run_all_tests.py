@@ -35,6 +35,7 @@ CHROMIUM = "Configured Chromium executable"
 PLAYWRIGHT = "Playwright Chromium installation"
 MEDIA_OFFLINE = "Offline media storage tests"
 MEDIA_LIVE = "Media server integration tests"
+MEDIA_BROWSER = "BrowserClient integration with development Garage"
 SECURITY_PY = "SecurityPY tests"
 COMPOSE_VERSION = "Docker Compose version"
 POSTGRES_START = "PostgreSQL Compose startup"
@@ -54,7 +55,7 @@ WEB_CHECKS = (
     ("SecurityTS browser TypeScript", ("run", "typecheck:browser"), "SecurityTS"),
 )
 CHECKS = (
-    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, MEDIA_OFFLINE, MEDIA_LIVE,
+    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, MEDIA_OFFLINE, MEDIA_LIVE, MEDIA_BROWSER,
     SECURITY_PY, COMPOSE_VERSION, POSTGRES_START,
     POSTGRES_PORT, POSTGRES_CREATE, POSTGRES, POSTGRES_CLEANUP, POSTGRES_FALLBACK, HTTPS,
     *(label for label, _, _ in WEB_CHECKS), BASEDPYRIGHT,
@@ -350,6 +351,7 @@ def main() -> int:
 def run_tests(options: Options, report: Report) -> int:
     if not options.with_media_server:
         report.results[MEDIA_LIVE] = Result("skipped", "enable with --with-media-server")
+        report.results[MEDIA_BROWSER] = Result("skipped", "enable with --with-media-server")
 
     media_env = {name: value for name, value in os.environ.items() if name.startswith("MEDIA_STORAGE_")}
     env = {name: value for name, value in os.environ.items() if name not in media_env and not name.startswith("MEDIA_ATTACHMENT_")}
@@ -385,6 +387,8 @@ def run_tests(options: Options, report: Report) -> int:
         failed = next(reversed(report.results))
         report.block_remaining(f"{failed} failed", except_checks=(POSTGRES_CLEANUP, POSTGRES_FALLBACK))
         return 1
+    if options.with_media_server:
+        results.append(check(MEDIA_BROWSER, (*BROWSER_INTEGRATION_SUITE, "--live-media"), dict(env, **media_env), report))
     results.extend([
         check(SECURITY_PY, [*PYTEST, "SecurityPY/tests"], env, report),
         run_database_suites(env, report),
