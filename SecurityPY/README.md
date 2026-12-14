@@ -92,3 +92,7 @@ caller.
 
 The server's archive and group roster services use the same
 `EPOCH_MESSAGE_LIMIT` as the client state. The limit is seven messages.
+
+## Attachments
+
+Use `AttachmentEncryptor` for individual chunks or `encrypt_attachment` for bounded binary streams. Recipients use `parse_attachment_descriptor` and `decrypt_attachment_chunk` or `decrypt_attachment`. The [attachment format](ATTACHMENT_FORMAT.md) defines the wire bytes, staging workflow, and interoperability tests.

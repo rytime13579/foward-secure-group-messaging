@@ -81,6 +81,10 @@ Create `index.html` in that directory.
 </body>
 ```
 
-Serve the directory with `python -m http.server 8765 --bind 127.0.0.1 --directory /path/to/temp` and open `http://127.0.0.1:8765/` to run the fixture with browser Web Crypto. It exercises key-package verification, the epoch-zero codec, Welcome processing, a staged Add Commit, and encrypted messages in both directions.
+Serve the directory with `python -m http.server 8765 --bind 127.0.0.1 --directory /path/to/temp` and open `http://127.0.0.1:8765/` to run the fixture with browser Web Crypto. It exercises Blob and File attachment encryption, key-package verification, the epoch-zero codec, Welcome processing, a staged Add Commit, and encrypted messages in both directions. The BrowserClient Playwright suite also runs this fixture.
+
+## Attachments
+
+Use `encryptAttachmentBlob` to emit ciphertext parts to a backpressured sink. Recipients can open one authenticated part with `decryptAttachmentChunk` or verify the complete ciphertext with `decryptAttachmentBlob` or `decryptAttachmentParts`. The [attachment format](../SecurityPY/ATTACHMENT_FORMAT.md) describes the encrypted descriptor, cancellation, and the upload sequence.
 
 See the [Python parity checklist](PARITY.md) for the public method mappings, protocol representations, and cross-language coverage.
