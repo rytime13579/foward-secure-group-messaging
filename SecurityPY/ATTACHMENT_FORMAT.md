@@ -7,7 +7,7 @@ SecurityPY and SecurityTS implement the same format for images and videos. The s
 1. Read the current limits from `GET /api/groups/{group_id}/attachments`. Pick a fresh sender-generated UUID for the attachment and use it as `reservation_id` in the upload API. Use the canonical lowercase hyphenated UUID as `attachment_id` in the encryption API.
 2. Encrypt once with the selected layout and stage the output parts in order. For large browser files, use an application-managed bounded-memory sink backed by local storage. Use `finish()` to get the SHA-256 digest of the emitted parts.
 3. Send `reservation_id`, `format_version`, `chunk_bytes`, `plaintext_bytes`, `ciphertext_bytes`, and `ciphertext_sha256` in the reservation request. The API assigns its own UUID, recorded as `storage_id` in the encrypted descriptor. It is the UUID used in the API's upload, status, completion, and retrieval paths.
-4. Upload the staged parts with one-based part numbers, verify completion, and call `descriptor(storage_id)`. Put that descriptor in the encrypted message or history record once publication is integrated.
+4. Upload the staged parts with one-based part numbers, verify completion, and call `descriptor(storage_id)`. Place that descriptor in the versioned encrypted message. The [archive integration](../README.md#encrypted-message-content-and-publication) binds the ordered storage IDs to the archived packet.
 
 The cryptographic attachment UUID is available before the digest is computed. The storage UUID becomes available after reservation and is authenticated by the enclosing encrypted message or history. Use the group and attachment identity from the authenticated application context when opening any part.
 

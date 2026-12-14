@@ -1,7 +1,11 @@
 import { EPOCH_MESSAGE_LIMIT, PrivateKeyPackage } from "discord2-security-ts";
-import type { ClientSecurity, GroupPolicy, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
+import type { AttachmentDescriptor, ClientSecurity, GroupPolicy, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
+import { AttachmentClient, parseStagedAttachments } from "./attachmentClient";
+import type { AttachmentTransferOptions, StagedAttachment } from "./attachmentClient";
+import { decodeMessageContent, encodeMessageContent, messageContentPrefix, validateMessageAttachments } from "./messageContent";
+import type { MessageContent } from "./messageContent";
 import { BrowserAuthError, listDevices, loadDeviceSecurity, request } from "./browserAuth";
-import { PersonalHistory } from "./personalHistory";
+import { open, PersonalHistory, seal } from "./personalHistory";
 import type { HistoryUpload, PersonalMessage } from "./personalHistory";
 import { restore, snapshot, withChatStore } from "./chatStore";
 import { base64, decodeCommit, decodePackage, decodeWelcome, encodeCommit, encodePackage, encodeWelcome, unbase64 } from "./membershipCodec";
@@ -29,6 +33,7 @@ interface Packet {
   epoch: number;
   encrypted_sender_data: string;
   ciphertext: string;
+  attachment_ids?: readonly string[];
 }
 interface Receipt {
   group_id: string;
@@ -43,13 +48,13 @@ interface Batch {
   messages: ArchivePacket[];
   revoked_device_ids: string[];
 }
-interface History {
+interface History extends MessageContent {
   id: string;
   sender: string;
-  text: string;
   epoch: number;
   index: number | null;
   failed?: true;
+  protectedAttachments?: string;
   accountSync?: "pending" | "synced" | HistoryUpload;
 }
 interface Publication {
@@ -72,7 +77,7 @@ interface Group {
   registered: boolean;
   joinedEpoch?: number;
   history: History[];
-  outbox: { id: string; packet: Packet } | null;
+  outbox: { id: string; packet: Packet; next?: ReturnType<typeof snapshot> } | null;
   publication: Publication | null;
 }
 export interface Invitation {
@@ -92,8 +97,17 @@ export interface Invitation {
   committer_user_id?: string;
   committer_signing_public_key_b64?: string;
 }
+interface AttachmentDraft {
+  id: string;
+  groupId: string;
+  text: string;
+  staged?: StagedAttachment[];
+  protectedStage?: string;
+}
+
 interface ChatData {
   groups: Group[];
+  attachmentDrafts?: AttachmentDraft[];
   applied: string[];
   pendingAcks?: Set<string>;
   joinedGroupId?: string;
@@ -210,10 +224,13 @@ export class GroupChat {
   private syncAgain = false;
   private enrollmentRetryAt: number | undefined;
   private rotationRetries = new Map<string, number>();
+  private readonly attachments: AttachmentClient;
 
   private constructor(
     private readonly deviceId: string, private readonly account: string, private readonly security: ClientSecurity,
-  ) {}
+  ) {
+    this.attachments = new AttachmentClient(deviceId);
+  }
 
   static async open(account: string, deviceId: string | null): Promise<GroupChat> {
     if (!deviceId) throw new Error("Enroll this browser before opening chat.");
@@ -282,7 +299,60 @@ export class GroupChat {
   }
 
   private run<T>(use: (data: ChatData, save: Save) => Promise<T>): Promise<T> {
-    return withChatStore(this.deviceId, initial, use);
+    return withChatStore(this.deviceId, initial, async (data, persist, attachmentKey) => {
+      const context = (kind: string, groupId: string, id: string) =>
+        JSON.stringify(["d2 local attachment state v1", this.deviceId, kind, groupId, id]);
+      for (const group of data.groups) {
+        for (const entry of group.history) {
+          if (!entry.protectedAttachments) continue;
+          try {
+            entry.attachments = validateMessageAttachments(
+              await open(await attachmentKey(), context("message", group.id, entry.id), entry.protectedAttachments),
+              group.id,
+            );
+          } catch {
+            // Local storage failure must not block ratchet synchronization or expose descriptor data.
+            delete entry.attachments;
+          }
+        }
+      }
+      for (const draft of data.attachmentDrafts ?? []) {
+        if (!draft.protectedStage) continue;
+        try {
+          draft.staged = parseStagedAttachments(
+            await open(await attachmentKey(), context("draft", draft.groupId, draft.id), draft.protectedStage), draft.groupId,
+          );
+        } catch {
+          delete draft.staged;
+        }
+      }
+
+      return use(data, async () => {
+        const groups = [];
+        for (const group of data.groups) {
+          const history = [];
+          for (const entry of group.history) {
+            if (entry.attachments?.length && !entry.protectedAttachments) {
+              entry.protectedAttachments = await seal(
+                await attachmentKey(), context("message", group.id, entry.id), entry.attachments,
+              );
+            }
+            const { attachments: _inMemoryAttachments, ...persisted } = entry;
+            history.push(persisted);
+          }
+          groups.push({ ...group, history });
+        }
+        const attachmentDrafts = [];
+        for (const draft of data.attachmentDrafts ?? []) {
+          if (draft.staged && !draft.protectedStage) {
+            draft.protectedStage = await seal(await attachmentKey(), context("draft", draft.groupId, draft.id), draft.staged);
+          }
+          const { staged: _inMemoryStage, ...persisted } = draft;
+          attachmentDrafts.push(persisted);
+        }
+        await persist({ ...data, groups, ...(data.attachmentDrafts ? { attachmentDrafts } : {}) });
+      });
+    });
   }
 
   async create(name: string, id: string = crypto.randomUUID()): Promise<string> {
@@ -500,39 +570,188 @@ export class GroupChat {
   async send(groupId: string, text: string): Promise<void> {
     await this.run(async (data, save) => {
       await this.syncData(data, save);
-      await this.sendText(this.find(data, groupId), text, save);
+      await this.sendContent(this.find(data, groupId), { text }, save);
     });
   }
 
+  async sendAttachments(
+    groupId: string, text: string, files: readonly File[], options: AttachmentTransferOptions = {},
+  ): Promise<string> {
+    const id = crypto.randomUUID();
+    await this.withDraftLock(id, async () => {
+      await this.run(async (data, save) => {
+        if (!this.find(data, groupId).state) throw new Error("Membership in this group has ended.");
+        (data.attachmentDrafts ??= []).push({ id, groupId, text });
+        await save();
+      });
+      // Browser storage and upload work happen outside the group ratchet lock.
+      let staged: StagedAttachment[];
+      try {
+        staged = await this.attachments.stage(groupId, id, files, options);
+      } catch (error) {
+        await this.removeDraft(id).catch(() => {});
+        throw error;
+      }
+      await this.run(async (data, save) => {
+        this.findDraft(data, id).staged = staged;
+        await save();
+      });
+      await this.finishAttachmentSend(id, options);
+    });
+    return id;
+  }
+
+  pendingAttachmentSends(groupId: string): Promise<{ id: string; text: string; ready: boolean }[]> {
+    return this.run(async (data) => (data.attachmentDrafts ?? []).filter((draft) => draft.groupId === groupId)
+      .map(({ id, text, staged }) => ({ id, text, ready: staged !== undefined })));
+  }
+
+  async resumeAttachmentSend(id: string, options: AttachmentTransferOptions = {}): Promise<void> {
+    await this.withDraftLock(id, () => this.finishAttachmentSend(id, options));
+  }
+
+  async cancelAttachmentSend(id: string): Promise<void> {
+    await this.withDraftLock(id, async () => {
+      const draft = await this.getUnpublishedDraft(id);
+      if (draft) {
+        for (const item of draft.staged ?? []) await this.attachments.cancel(item);
+      }
+      await this.removeDraft(id, Boolean(draft));
+    });
+  }
+
+  downloadAttachment(
+    groupId: string, descriptor: AttachmentDescriptor, write: (chunk: Uint8Array, partNumber: number) => void | Promise<void>,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return this.attachments.download(groupId, descriptor, write, signal);
+  }
+
+  downloadAttachmentPart(groupId: string, descriptor: AttachmentDescriptor, index: number, signal?: AbortSignal) {
+    return this.attachments.downloadPart(groupId, descriptor, index, signal);
+  }
+
   async recoverSend(groupId: string, failedId: string): Promise<void> {
+    if ((await this.pendingAttachmentSends(groupId)).some(({ id }) => id === failedId)) {
+      return this.resumeAttachmentSend(failedId);
+    }
     await this.run(async (data, save) => {
       await this.syncData(data, save);
       const group = this.find(data, groupId);
       const failed = group.history.find((item) => item.id === failedId && item.failed && item.index === null);
-      if (failed) await this.sendText(group, failed.text, save, failed);
+      if (failed && !failed.attachments?.length) await this.sendContent(group, failed, save, undefined, failed);
     });
   }
 
-  private async sendText(group: Group, text: string, save: Save, failed?: History): Promise<void> {
+  private draftLock(id: string): string {
+    return "group-chat-attachment:" + this.deviceId + ":" + id;
+  }
+
+  private async withDraftLock<T>(id: string, use: () => Promise<T>): Promise<T> {
+    return await navigator.locks.request(this.draftLock(id), use);
+  }
+
+  private findDraft(data: ChatData, id: string): AttachmentDraft {
+    const draft = data.attachmentDrafts?.find((item) => item.id === id);
+    if (!draft) throw new Error("This attachment draft is unavailable.");
+    return draft;
+  }
+
+  private getUnpublishedDraft(id: string): Promise<AttachmentDraft | undefined> {
+    return this.run(async (data, save) => {
+      const draft = data.attachmentDrafts?.find((item) => item.id === id);
+      if (!draft) return undefined;
+      const group = this.find(data, draft.groupId);
+      // Resolve any ambiguous upload to the message archive before reusing or cancelling its attachments.
+      if (group.outbox?.id === id) await this.flush(group, save);
+      return group.history.some((entry) => entry.id === id && entry.index !== null) ? undefined : draft;
+    });
+  }
+
+  private async finishAttachmentSend(id: string, options: AttachmentTransferOptions): Promise<void> {
+    const draft = await this.getUnpublishedDraft(id);
+    if (!draft) {
+      await this.removeDraft(id);
+      return;
+    }
+    if (!draft.staged) throw new Error("Local staging was interrupted. Cancel this draft and select the files again.");
+    const attachments: AttachmentDescriptor[] = [];
+    for (const [index, item] of draft.staged.entries()) {
+      attachments.push(await this.attachments.upload(id, item, index, () => this.run(async (data, save) => {
+        const saved = this.findDraft(data, id);
+        if (!draft.staged) throw new Error("Missing local attachment staging state.");
+        saved.staged = draft.staged;
+        delete saved.protectedStage;
+        await save();
+      }), options));
+    }
+    options.signal?.throwIfAborted();
+    await this.run(async (data, save) => {
+      await this.syncData(data, save);
+      const group = this.find(data, draft.groupId);
+      const prior = group.history.find((item) => item.id === id);
+      if (prior && prior.index !== null) return;
+      options.signal?.throwIfAborted();
+      await this.sendContent(group, { text: draft.text, attachments }, save, id, prior);
+    });
+    // Publication is already durable. Any local file removal failure can be retried on the next sync.
+    await this.removeDraft(id).catch(() => {});
+  }
+
+  private async removeDraft(id: string, cancelled = false): Promise<void> {
+    const exists = await this.run(async (data) => data.attachmentDrafts?.some((item) => item.id === id));
+    if (!exists) return;
+    await this.attachments.discard(id);
+    await this.run(async (data, save) => {
+      const draft = this.findDraft(data, id);
+      if (cancelled) {
+        const group = this.find(data, draft.groupId);
+        group.history = group.history.filter((entry) => entry.id !== id || entry.index !== null);
+      }
+      data.attachmentDrafts = (data.attachmentDrafts ?? []).filter((item) => item.id !== id);
+      await save();
+    });
+  }
+
+  private async clearPublishedDrafts(): Promise<void> {
+    const ids = await this.run(async (data) => (data.attachmentDrafts ?? []).filter((draft) =>
+      data.groups.some((group) => group.id === draft.groupId
+        && group.history.some((entry) => entry.id === draft.id && entry.index !== null))).map(({ id }) => id));
+    for (const id of ids) {
+      await navigator.locks.request(this.draftLock(id), { ifAvailable: true }, async (lock) => {
+        if (lock) await this.removeDraft(id).catch(() => {});
+      });
+    }
+  }
+
+  private async sendContent(group: Group, content: MessageContent, save: Save, id: string = crypto.randomUUID(), failed?: History) {
     if (!group.state) throw new Error("Membership in this group has ended.");
+    if (group.outbox) throw new Error("An earlier send is waiting for its archive receipt.");
     const status = await this.drain(group, save);
     const saved = group.state;
+    const attachmentIds = content.attachments?.map(({ storage_id }) => storage_id) ?? [];
+    const hasAttachments = attachmentIds.length > 0;
     if (status.revoked_device_ids.length || status.active_epoch !== saved.epoch || status.accepted >= status.limit
-        || (failed && saved.epoch <= failed.epoch)) {
+        || (!hasAttachments && failed && saved.epoch <= failed.epoch)) {
       throw new GroupEpochPending(group.id, saved.epoch);
     }
-    const { envelope, state } = this.security.encryptMessage(restore(saved), text);
-    const id = crypto.randomUUID();
+    const framed = hasAttachments || content.text.startsWith(messageContentPrefix);
+    const plaintext = framed ? encodeMessageContent(group.id, content) : content.text;
+    const { envelope, state } = this.security.encryptMessage(restore(saved), plaintext);
+    const next = snapshot(state);
     group.outbox = { id, packet: {
       epoch: envelope.epoch, ciphertext: base64(envelope.ciphertext), encrypted_sender_data: base64(envelope.encryptedSenderData),
-    } };
-    group.state = snapshot(state);
+      ...(hasAttachments ? { attachment_ids: attachmentIds } : {}),
+    }, ...(hasAttachments ? { next } : {}) };
+    if (!hasAttachments) group.state = next;
     if (failed) group.history = group.history.filter((item) => item !== failed);
-    group.history.push({ id, sender: this.deviceId, text, epoch: state.epoch, index: null });
+    group.history.push({ id, sender: this.deviceId, text: content.text, epoch: state.epoch, index: null,
+      ...(content.attachments?.length ? { attachments: content.attachments } : {}) });
     await save();
     await this.flush(group, save);
     if (group.history.find((item) => item.id === id)?.failed) {
-      throw new Error("The epoch stopped accepting messages before this send. Sync to recover it.");
+      throw new Error(hasAttachments ? "The attachment message was not accepted. Resume or cancel the draft."
+        : "The epoch stopped accepting messages before this send. Sync to recover it.");
     }
     await this.syncGroup(group, save);
   }
@@ -552,6 +771,7 @@ export class GroupChat {
       do {
         this.syncAgain = false;
         view = await this.syncOnce();
+        await this.clearPublishedDrafts();
       } while (this.syncAgain);
       return view;
     } finally {
@@ -654,7 +874,7 @@ export class GroupChat {
 
   private async flush(group: Group, save: Save): Promise<void> {
     if (!group.outbox) return;
-    const { id, packet } = group.outbox;
+    const { id, packet, next } = group.outbox;
     const entry = group.history.find((item) => item.id === id);
     if (!entry) throw new Error("Missing local outbox entry.");
     try {
@@ -663,11 +883,22 @@ export class GroupChat {
           || !Number.isSafeInteger(receipt.transcript_index) || receipt.transcript_index < 1) {
         throw new Error("The message receipt did not match the saved send.");
       }
+      if (next && group.state?.epoch === next.epoch) {
+        // Commit only our staged sender step. Other leaves may have been drained while applying a delivery.
+        const state = group.state;
+        const sender = next.ratchets.find(([leaf]) => leaf === next.ownLeafIndex);
+        const previous = state.ratchets.find(([leaf]) => leaf === state.ownLeafIndex);
+        if (!sender) throw new Error("The saved attachment send is missing its sender ratchet.");
+        if (!previous || previous[2] < sender[2]) {
+          group.state = { ...state, ratchets: [...state.ratchets.filter(([leaf]) => leaf !== state.ownLeafIndex), sender] };
+        }
+      }
       entry.index = receipt.transcript_index;
       entry.accountSync = "pending";
     } catch (error) {
       if (!(error instanceof BrowserAuthError)
-          || !["epoch-closed", "epoch-full", "removal-required"].includes(error.archiveRejection ?? "")) throw error;
+          || (!["epoch-closed", "epoch-full", "removal-required"].includes(error.archiveRejection ?? "")
+            && !(next && error.archiveRejection === "attachment-unavailable"))) throw error;
       entry.failed = true;
     }
     group.outbox = null;
@@ -690,7 +921,8 @@ export class GroupChat {
       if (!sender) throw new Error("Message sender has no active leaf.");
       state = decoded.state;
       group.state = snapshot(state);
-      group.history.push({ id: packet.message_id, sender, text: decoded.plaintext,
+      const content = decodeMessageContent(group.id, decoded.plaintext, packet.attachment_ids);
+      group.history.push({ id: packet.message_id, sender, ...content,
         index: packet.transcript_index, epoch: packet.epoch, accountSync: "pending" });
       await save();
     }
@@ -944,7 +1176,7 @@ export class GroupChat {
 
   private async syncGroup(group: Group, save: Save): Promise<void> {
     if (!group.state) this.rotationRetries.delete(group.id);
-    while (group.state && !group.publication) {
+    while (group.state && !group.publication && !group.outbox) {
       const batch = await this.drain(group, save);
       this.rotationRetries.delete(group.id);
       const state = restore(group.state);
@@ -1001,7 +1233,13 @@ export class GroupChat {
           throw error;
         }
       }
-      await this.flush(group, save);
+      try {
+        await this.flush(group, save);
+      } catch (error) {
+        // A removed device may lose permission to probe an ambiguous attachment receipt.
+        // Keep that outbox available for reconciliation and still process membership removal.
+        if (!group.outbox?.next || !(error instanceof BrowserAuthError) || error.status !== 403) throw error;
+      }
     }
     const deliveries = await request<InboxItem[]>(inbox);
     for (const item of deliveries.sort((a, b) => a.epoch - b.epoch)) await this.apply(data, item, save);
@@ -1030,6 +1268,7 @@ export class GroupChat {
           if (!entry.accountSync || entry.accountSync === "pending") {
             entry.accountSync = await history.encrypt({
               id: entry.id, group: group.id, title: group.name, sender: entry.sender, text: entry.text, index: entry.index,
+              ...(entry.attachments?.length ? { attachments: entry.attachments } : {}),
             });
             changed = true;
           }
