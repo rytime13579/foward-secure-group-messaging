@@ -1,8 +1,8 @@
 from hashlib import sha256
 from json import dumps
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from ...signatures import verify_ed25519
 from ....models.group_models.group_policy import GroupPolicy, require_committer, require_policy
 from ....models.group_models.managed_group_state import ManagedGroupState
 from ....models.key_models.key_package import PublicKeyPackage
@@ -92,10 +92,12 @@ def _encode_body(
 
 def verify_commit_signature(context: bytes, commit: SignedCommit, signing_key: bytes, policy: GroupPolicy) -> bytes:
     """Verify the signed action and return the canonical body used by the epoch key schedule."""
-    if type(commit.sender_leaf_index) is not int or commit.sender_leaf_index < 0 or len(commit.confirmation_tag) != 32:
-        raise ValueError("Invalid Commit sender or confirmation tag.")
+    if (type(commit.sender_leaf_index) is not int or not 0 <= commit.sender_leaf_index <= 2**53 - 1
+            or type(commit.epoch) is not int or not 0 <= commit.epoch <= 2**53 - 1
+            or len(commit.confirmation_tag) != 32):
+        raise ValueError("Invalid Commit sender, epoch, or confirmation tag.")
     body = _encode_body(context, commit)
-    Ed25519PublicKey.from_public_bytes(signing_key).verify(commit.signature, body + commit.confirmation_tag)
+    verify_ed25519(signing_key, commit.signature, body + commit.confirmation_tag)
     proposal = commit.proposals[0]
     require_committer(policy, commit.sender_leaf_index, proposal.action, proposal.target_leaf_index)
     return body

@@ -29,6 +29,7 @@ app = FastAPI(
         {"name": "Invitations", "description": "Approve and claim signed packages for group membership."},
         {"name": "Groups", "description": "Group registration and founder-published epoch rosters."},
         {"name": "Messages", "description": "Ciphertext storage and membership-scoped transcripts."},
+        {"name": "Attachments", "description": "Resumable encrypted uploads and authorized ciphertext downloads."},
     ],
 )
 app.include_router(router)

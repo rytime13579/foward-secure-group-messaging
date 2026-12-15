@@ -142,6 +142,21 @@ test("matches the signed Welcome body and opens Python's randomized Welcome", as
   await assert.rejects(service.openWelcome(bob, privatePackage, welcome, { ...inviter, signingPublicKey: bob.signingPublicKey }), /signature/);
 });
 
+test("rejects authenticated Welcome artifacts with malformed metadata", async () => {
+  const { alice, bob, privatePackage, publicPackage } = participants();
+  const fields = JSON.parse(decodeUtf8(hex(vector.welcomeBody))) as Record<string, unknown>;
+  const inviter = { credential: utf8(alice.userId), signingPublicKey: alice.signingPublicKey };
+  const infoContext = welcomeContext(vector.packageId, "info");
+  for (const mutation of [{ group_id: 42 }, { title: null }, { epoch: 2 ** 53 }, { seed_hash: "群" }]) {
+    const body = utf8(JSON.stringify({ ...fields, ...mutation }));
+    const encryptedGroupInfo = await sealHpke(publicPackage.initPublicKey, infoContext,
+      concatBytes(signEd25519(alice.signingSeed, body), body));
+    await assert.rejects(new WelcomeService().openWelcome(bob, privatePackage, {
+      packageId: vector.packageId, encryptedGroupSecrets: hex(vector.welcomeSecrets), encryptedGroupInfo,
+    }, inviter), /Welcome/);
+  }
+});
+
 test("signed JSON uses Python byte encoding detection", () => {
   const doc = '{"value":1}';
   for (const width of [2, 4] as const) {

@@ -1,4 +1,6 @@
 from dataclasses import replace
+from json import dumps
+from typing import cast
 
 import pytest
 from cryptography.exceptions import InvalidSignature, InvalidTag
@@ -6,6 +8,7 @@ from cryptography.exceptions import InvalidSignature, InvalidTag
 from SecurityPY import ServerSecurity, decode_epoch_zero, encode_epoch_zero
 from SecurityPY.models._user import _User
 from SecurityPY._services.group_services.group_service_helpers.commit_codec import _encode_body, _encode_context
+from SecurityPY._services.group_services.group_service_helpers.welcome_service import _WelcomeService
 from SecurityPY._services.group_services.key_services.key_package_service import _generate_packages
 from SecurityPY._services.group_services.key_services.tree_key_service import _TreeKeyService
 from SecurityPY._services.message_services.message_service import MissingSenderGeneration
@@ -13,6 +16,28 @@ from SecurityPY._services.message_services.message_service import MissingSenderG
 from .protocol_services import ProtocolGroups, ProtocolMessages
 
 from .test_epoch_rotation import Chat, chat as chat, identity, managed, send
+
+
+@pytest.mark.parametrize(("field", "malformed"), [("group_id", 42), ("title", None), ("epoch", 2**53), ("seed_hash", "群")])
+def test_rejects_authenticated_welcome_with_malformed_metadata(
+    monkeypatch: pytest.MonkeyPatch, field: str, malformed: object,
+) -> None:
+    groups = ProtocolGroups(_TreeKeyService())
+    alice = _User("alice", "Alice")
+    bob = _User("bob", "Bob")
+    founder = groups.create_group(alice, "Group")
+    package, = _generate_packages(bob, identity(bob).credential, 1)
+
+    def encode(value: object) -> bytes:
+        if isinstance(value, dict):
+            value = {**cast(dict[str, object], value), field: malformed}
+        return dumps(value, sort_keys=True, separators=(",", ":")).encode()
+
+    monkeypatch.setattr(_WelcomeService, "_encode", staticmethod(encode))
+    addition = groups.add_member(alice, founder, package, identity(bob))
+    with pytest.raises(ValueError, match="Welcome"):
+        _ = groups.accept_welcome(bob, addition.welcome, expected_inviter=identity(alice))
+    assert package.package_id in bob.private_packages
 
 
 def test_add_welcome_and_existing_member_commit() -> None:

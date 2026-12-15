@@ -8,3 +8,4 @@ __pycache__/
 .vscode//.venv/
 /.client-data/
 /group-chat-local-ca.crt
+/.group-chat-local-ca.*.tmp

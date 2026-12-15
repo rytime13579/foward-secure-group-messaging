@@ -1,9 +1,15 @@
+from collections import defaultdict
+from datetime import UTC, datetime
 from uuid import UUID
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from ..models import ChatGroup, EpochMember, GroupEpoch, Message
+from ..core.config import get_attachment_settings
+from ..models import (
+    AttachmentRecipient, BrowserDevice, ChatGroup, EpochMember, GroupAccountMember, GroupEpoch,
+    MediaAttachment, Message, MessageAttachment,
+)
 from ..schemas.archive_batch import ArchiveBatch
 from ..schemas.archive_receipt import ArchiveReceipt
 from ..schemas.archived_message_response import ArchivedMessageResponse
@@ -31,6 +37,65 @@ class ArchiveFull(Exception):
 
 class ArchivePruned(Exception):
     pass
+
+
+class AttachmentUnavailable(Exception):
+    pass
+
+
+def commit_attachments(db: Session, message: Message, caller: str, attachment_ids: list[UUID]) -> None:
+    limits = get_attachment_settings()
+    group_id = message.group_id
+    device = db.get(BrowserDevice, caller)
+    if (device is None or not device.group_approved or device.revoked_at is not None
+        or db.get(GroupAccountMember, (group_id, device.account_id)) is None):
+        raise AttachmentUnavailable("An approved group device is required to publish attachments")
+    if len(attachment_ids) > limits.max_per_message:
+        raise AttachmentUnavailable("The message exceeds its attachment count limit")
+
+    # The group lock and sorted attachment row locks serialize publication against
+    # roster changes, another publication, and expiry/cancellation cleanup.
+    rows = {row.attachment_id: row for row in db.scalars(select(MediaAttachment).where(
+        MediaAttachment.group_id == group_id, MediaAttachment.device_id == caller,
+        MediaAttachment.attachment_id.in_(attachment_ids),
+    ).order_by(MediaAttachment.attachment_id).with_for_update())}
+    now = datetime.now(UTC)
+    if len(rows) != len(attachment_ids) or any(
+        row.state != "uploaded" or row.expires_at.replace(tzinfo=row.expires_at.tzinfo or UTC) <= now
+        or row.plaintext_bytes > limits.max_plaintext_bytes
+        or row.actual_bytes != row.ciphertext_bytes or row.completed_at is None for row in rows.values()
+    ):
+        raise AttachmentUnavailable("One or more attachments are unavailable for publication")
+    if sum(row.plaintext_bytes for row in rows.values()) > limits.max_message_plaintext_bytes:
+        raise AttachmentUnavailable("The message exceeds its combined attachment size limit")
+
+    recipients = list(db.scalars(select(BrowserDevice.account_id)
+        .join(EpochMember, EpochMember.user_id == BrowserDevice.device_id)
+        .join(GroupAccountMember, (GroupAccountMember.account_id == BrowserDevice.account_id)
+              & (GroupAccountMember.group_id == EpochMember.group_id))
+        .where(EpochMember.group_id == group_id, EpochMember.epoch == message.epoch,
+               BrowserDevice.group_approved, BrowserDevice.revoked_at.is_(None)).distinct()))
+    for position, attachment_id in enumerate(attachment_ids):
+        rows[attachment_id].state = "committed"
+        db.add(MessageAttachment(group_id=group_id, message_id=message.message_id,
+                                 position=position, attachment_id=attachment_id))
+        db.add_all(AttachmentRecipient(attachment_id=attachment_id, account_id=recipient) for recipient in recipients)
+
+
+def ordered_links(db: Session, group_id: str, message_ids: list[UUID]) -> dict[UUID, list[UUID]]:
+    links: dict[UUID, list[UUID]] = defaultdict(list)
+    for message_id, attachment_id in db.execute(select(MessageAttachment.message_id, MessageAttachment.attachment_id)
+        .where(MessageAttachment.group_id == group_id, MessageAttachment.message_id.in_(message_ids))
+        .order_by(MessageAttachment.message_id, MessageAttachment.position)).tuples():
+        links[message_id].append(attachment_id)
+    return links
+
+
+def archive_response(message: Message, links: dict[UUID, list[UUID]]) -> ArchivedMessageResponse:
+    result = ArchivedMessageResponse.model_validate(message, from_attributes=True)
+    if attachment_ids := links.get(message.message_id):
+        result.attachment_ids = attachment_ids
+    return result
 
 
 def status(db: Session, group_id: str, caller: str, epoch: int | None) -> ArchiveStatus:
@@ -81,10 +146,14 @@ def upload(
                                         epoch=packet.epoch, ciphertext=packet.ciphertext,
                                         encrypted_sender_data=packet.encrypted_sender_data)
             db.add(message)
+            if packet.attachment_ids:
+                db.flush([message])
+                commit_attachments(db, message, caller, packet.attachment_ids)
             group.next_transcript_index += 1
             notify_group(db, group_id, packet.epoch)
-        elif message.epoch != packet.epoch or not matches_packet(message, packet):
-            raise Conflict("Message ID already holds a different packet")
+        elif (message.epoch != packet.epoch or not matches_packet(message, packet)
+              or ordered_links(db, group_id, [message_id]).get(message_id, []) != packet.attachment_ids):
+            raise Conflict("Message ID already holds a different packet or attachment list")
 
         return ArchiveReceipt.model_validate(message, from_attributes=True)
 
@@ -106,10 +175,11 @@ def batch(db: Session, group_id: str, caller: str, epoch: int) -> ArchiveBatch:
         if db.get_one(GroupEpoch, (group_id, epoch)).delivery_pruned:
             raise ArchivePruned("The acknowledged delivery batch was pruned")
         active = current_epoch(db, group_id)
-        rows = db.scalars(select(Message).where(
+        rows = list(db.scalars(select(Message).where(
             Message.group_id == group_id, Message.epoch == epoch,
-        ).order_by(Message.transcript_index))
-        messages = [ArchivedMessageResponse.model_validate(row, from_attributes=True) for row in rows]
+        ).order_by(Message.transcript_index)))
+        links = ordered_links(db, group_id, [row.message_id for row in rows]) if rows else {}
+        messages = [archive_response(row, links) for row in rows]
         return ArchiveBatch(
             active_epoch=active, accepted=len(messages), limit=EPOCH_MESSAGE_LIMIT, messages=messages,
             revoked_device_ids=revoked_members(db, group_id, epoch) if epoch == active else [],
@@ -145,4 +215,4 @@ def retrieve(db: Session, group_id: str, index: int, caller: str) -> ArchivedMes
         message = db.scalars(query).one_or_none()
         if message is None:
             raise ArchiveNotFound("Unknown transcript entry")
-        return ArchivedMessageResponse.model_validate(message, from_attributes=True)
+        return archive_response(message, ordered_links(db, group_id, [message.message_id]))

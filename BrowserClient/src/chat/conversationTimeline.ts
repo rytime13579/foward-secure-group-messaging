@@ -3,7 +3,7 @@ import type { PersonalMessage } from "./personalHistory";
 
 type ConversationGroup = Pick<ChatView["groups"][number], "id" | "history">;
 type LiveMessage = ConversationGroup["history"][number];
-type RecoveredMessage = Pick<PersonalMessage, "id" | "sender" | "text" | "index"> & {
+type RecoveredMessage = Pick<PersonalMessage, "id" | "sender" | "text" | "index" | "attachments"> & {
   epoch?: never;
   failed?: never;
 };
@@ -16,9 +16,13 @@ export function conversationTimeline(
   for (const entry of group.history) {
     if (!messages.has(entry.id)) messages.set(entry.id, entry);
   }
-  for (const { group: groupId, id, sender, text, index } of recovered) {
-    if (groupId === group.id && !messages.has(id)) {
-      messages.set(id, { id, sender, text, index });
+  for (const { group: groupId, id, sender, text, index, attachments } of recovered) {
+    if (groupId !== group.id) continue;
+    const live = messages.get(id);
+    if (!live) {
+      messages.set(id, { id, sender, text, index, ...(attachments?.length ? { attachments } : {}) });
+    } else if (!live.attachments?.length && attachments?.length && live.index === index && live.sender === sender) {
+      messages.set(id, { ...live, attachments });
     }
   }
 

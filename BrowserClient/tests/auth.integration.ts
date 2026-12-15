@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
@@ -2500,4 +2500,181 @@ test("account members share presence and sender labels and are removed together"
   } finally {
     await Promise.all(contexts.map((context) => context.close()));
   }
+});
+
+
+test("live Garage media sends, plays and restores encrypted image and video attachments", async ({ browser, baseURL }) => {
+  test.skip(process.env.BROWSER_CLIENT_TEST_MEDIA !== "1", "Needs the opt-in development Garage deployment");
+  if (!baseURL) throw new Error("Missing browser test URL.");
+  test.setTimeout(120_000);
+  const aliceContext = await browser.newContext({ baseURL });
+  const bobContext = await browser.newContext({ baseURL });
+  const replacementContext = await browser.newContext({ baseURL, userAgent: "Mozilla/5.0 (Android) Firefox/132.0" });
+  const historyPassphrase = "synthetic media history passphrase";
+  const room = "Development media room";
+  try {
+    // Use the ordinary Blob download path for the small fixture. File picker streaming is tested independently.
+    await bobContext.addInitScript(() => Object.defineProperty(window, "showSaveFilePicker", { value: undefined }));
+    const alice = await aliceContext.newPage();
+    const bob = await bobContext.newPage();
+    await authenticate(alice, "live-media-alice", true);
+    await authenticate(bob, "live-media-bob", true);
+    await joinPair(alice, bob, room);
+    const groupId = await activeGroupId(alice);
+    await openSettings(bob, "Recover history");
+    await bob.getByLabel("History passphrase").fill(historyPassphrase);
+    await bob.getByRole("button", { name: "Unlock personal history" }).click();
+    await expect(bob.getByText("History key version 1")).toBeVisible();
+    await openGroup(bob, room);
+
+    const image = await readFile(new URL("./fixtures/green.png", import.meta.url));
+    const video = await readFile(new URL("./fixtures/green.webm", import.meta.url));
+    const fileInput = alice.getByLabel("Attachment files");
+    let allowPart: (() => void) | undefined;
+    let reachedPart: (() => void) | undefined;
+    const partReached = new Promise<void>((resolve) => { reachedPart = resolve; });
+    const partPaused = new Promise<void>((resolve) => { allowPart = resolve; });
+    await alice.route("**/attachments/*/parts/*", async (route) => {
+      reachedPart?.();
+      await partPaused;
+      await route.abort().catch(() => {});
+    }, { times: 1 });
+    await fileInput.setInputFiles({ name: "cancelled.png", mimeType: "image/png", buffer: image });
+    await expect(alice.getByRole("img", { name: "Preview of cancelled.png" })).toBeVisible();
+    await alice.getByRole("button", { name: "Send", exact: true }).click();
+    await partReached;
+    await expect(alice.getByText("Uploading encrypted attachments…", { exact: true })).toBeVisible();
+    await alice.getByRole("button", { name: "Cancel upload", exact: true }).click();
+    allowPart?.();
+    await expect(alice.getByText("Attachment upload cancelled.", { exact: true })).toBeVisible();
+    const beforeSend = await alice.request.get("/api/groups/" + groupId + "/epochs/1/messages");
+    expect(await beforeSend.json()).toMatchObject({ accepted: 0 });
+
+    await fileInput.setInputFiles({ name: "green.png", mimeType: "image/png", buffer: image });
+    await expect(alice.getByRole("img", { name: "Preview of green.png" })).toBeVisible();
+    let interrupted = false;
+    await alice.route("**/attachments/*/parts/*", (route) => {
+      if (!interrupted) {
+        interrupted = true;
+        return route.abort();
+      }
+      return route.continue();
+    });
+    await alice.getByRole("button", { name: "Send", exact: true }).click();
+    await expect(alice.getByRole("button", { name: "Retry upload", exact: true })).toBeVisible();
+    await alice.getByRole("button", { name: "Retry upload", exact: true }).click();
+    await expect(alice.getByText("Attachment message sent.", { exact: true })).toBeVisible();
+    const first = bob.getByRole("list", { name: "Messages", exact: true }).getByRole("region", { name: "green.png", exact: true });
+    await expect(first.getByRole("img", { name: "green.png", exact: true })).toBeVisible();
+    expect(await first.getByRole("img").evaluate((image: HTMLImageElement) => [image.naturalWidth, image.naturalHeight])).toEqual([4, 3]);
+    await first.getByRole("button", { name: "View full image" }).click();
+    await expect(bob.getByRole("dialog", { name: "green.png" }).getByRole("img")).toBeVisible();
+    await bob.getByRole("button", { name: "Close image" }).click();
+
+    const composer = alice.locator(".composer");
+    const drop = await alice.evaluateHandle((bytes) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([new Uint8Array(bytes)], "green.webm", { type: "video/webm" }));
+      return transfer;
+    }, Array.from(video));
+    await composer.dispatchEvent("drop", { dataTransfer: drop });
+    await expect(alice.getByRole("button", { name: "Remove green.webm" })).toBeVisible();
+    await alice.getByRole("textbox", { name: "Message" }).evaluate((input, bytes) => {
+      const transfer = new DataTransfer();
+      transfer.items.add(new File([new Uint8Array(bytes)], "pasted-green.png", { type: "image/png" }));
+      input.dispatchEvent(new ClipboardEvent("paste", { clipboardData: transfer, bubbles: true, cancelable: true }));
+    }, Array.from(image));
+    await expect(alice.getByRole("img", { name: "Preview of pasted-green.png" })).toBeVisible();
+    await send(alice, "Together in one encrypted message");
+    const mixed = bob.getByRole("list", { name: "Messages", exact: true }).locator(":scope > li")
+      .filter({ hasText: "Together in one encrypted message" });
+    await expect(mixed.getByRole("region")).toHaveCount(2);
+    await expect(mixed.getByRole("region").nth(0)).toHaveAttribute("aria-label", "green.webm");
+    await expect(mixed.getByRole("region").nth(1)).toHaveAttribute("aria-label", "pasted-green.png");
+    const packet = await bob.request.get("/api/groups/" + groupId + "/epochs/1/messages");
+    expect(await packet.json()).toMatchObject({ accepted: 2, messages: [
+      { attachment_ids: [expect.any(String)] }, { attachment_ids: [expect.any(String), expect.any(String)] },
+    ] });
+    const card = mixed.getByRole("region", { name: "green.webm" });
+    await card.getByRole("button", { name: "Load video" }).click();
+    const player = card.locator("video");
+    await expect.poll(() => player.evaluate((element: HTMLVideoElement) => element.readyState)).toBeGreaterThan(1);
+    expect(await player.evaluate(async (element: HTMLVideoElement) => {
+      element.muted = true;
+      await element.play();
+      element.pause();
+      element.currentTime = 0.5;
+      return { duration: element.duration > 0, paused: element.paused, seeking: element.seekable.length > 0 };
+    })).toMatchObject({ duration: true, paused: true, seeking: true });
+    const downloaded = bob.waitForEvent("download");
+    await card.getByRole("button", { name: "Download original" }).click();
+    const original = await downloaded;
+    expect(original.suggestedFilename()).toBe("green.webm");
+    const originalPath = await original.path();
+    expect(await readFile(originalPath)).toEqual(video);
+
+    // The archive prunes the original epoch when both devices advance and acknowledge.
+    for (let index = 0; index < 5; index++) await send(alice, "Media rotation " + index);
+    const epochPath = "/api/groups/" + groupId + "/epochs/1/messages";
+    await expect.poll(async () => {
+      await sync(alice);
+      await sync(bob);
+      return (await bob.request.get(epochPath)).status();
+    }).toBe(410);
+    await bob.reload();
+    await expect(profile(bob)).toContainText("live-media-bob");
+    await openGroup(bob, room);
+    await expect(bob.getByRole("list", { name: "Messages", exact: true }).getByRole("region", { name: "green.webm" })).toHaveCount(1);
+
+    const replacement = await replacementContext.newPage();
+    await submitCredentials(replacement, "live-media-bob");
+    await approveSignIn(bob, replacement, historyPassphrase);
+    await signedInDevice(replacement, "live-media-bob");
+    await expect(replacement.getByLabel("Personal history sync")).toHaveText("Personal history synced");
+    await openSettings(replacement, "Recover history");
+    const restored = replacement.getByRole("list", { name: "Saved messages" });
+    await expect(restored.getByRole("region", { name: "green.png", exact: true })).toHaveCount(1);
+    await expect(restored.getByRole("region", { name: "green.webm", exact: true })).toHaveCount(1);
+    const restoredImage = restored.getByRole("region", { name: "green.png", exact: true });
+    await restoredImage.getByRole("button", { name: "View full image" }).click();
+    await expect(replacement.getByRole("dialog", { name: "green.png" }).getByRole("img")).toBeVisible();
+  } finally {
+    await Promise.all([aliceContext.close(), bobContext.close(), replacementContext.close()]);
+  }
+});
+
+test("the media picker rejects SVG and keeps text messaging available during a Garage outage", async ({ page }) => {
+  await authenticate(page, "offline-media-composer", true);
+  await createGroup(page, "Offline media composer");
+  const file = page.getByLabel("Attachment files");
+  await file.setInputFiles({
+    name: "unsafe.svg", mimeType: "image/svg+xml",
+    buffer: Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"><script>throw 1</script></svg>'),
+  });
+  await expect(page.getByRole("alert").filter({ hasText: "not a supported" })).toBeVisible();
+  const image = await readFile(new URL("./fixtures/green.png", import.meta.url));
+  const webm = await readFile(new URL("./fixtures/green.webm", import.meta.url));
+  let limit = 1000;
+  let available = true;
+  await page.route("**/api/groups/*/attachments", (route) => available ? route.fulfill({
+    json: { format_version: 1, chunk_bytes: 8 * 1024 ** 2, max_plaintext_bytes: limit,
+      max_message_plaintext_bytes: 1200, max_per_message: 2, max_range_bytes: 32 * 1024 ** 2 },
+  }) : route.fulfill({ status: 503, json: { detail: "Media storage is temporarily unavailable." } }));
+  await file.setInputFiles([
+    { name: "remove.png", mimeType: "image/png", buffer: image },
+    { name: "remove.webm", mimeType: "video/webm", buffer: webm },
+  ]);
+  await expect(page.getByRole("img", { name: "Preview of remove.png" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Remove remove.webm" })).toBeVisible();
+  await page.getByRole("button", { name: "Remove remove.png" }).click();
+  await page.getByRole("button", { name: "Remove remove.webm" }).click();
+  await expect(page.getByRole("list", { name: "Selected attachments" })).toHaveCount(0);
+  limit = 50;
+  await file.setInputFiles({ name: "over-limit.png", mimeType: "image/png", buffer: image });
+  await expect(page.getByRole("alert").filter({ hasText: "per-file limit" })).toBeVisible();
+  available = false;
+  await file.setInputFiles({ name: "offline.png", mimeType: "image/png", buffer: image });
+  await expect(page.getByRole("alert").filter({ hasText: "Media storage is temporarily unavailable" })).toBeVisible();
+  await send(page, "Text works while media is unavailable");
+  await expect(page.getByRole("list", { name: "Messages", exact: true }).getByText("Text works while media is unavailable")).toBeVisible();
 });

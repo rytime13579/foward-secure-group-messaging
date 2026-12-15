@@ -44,3 +44,23 @@ test("rejects noncanonical, unusable, and duplicate X25519 public keys with othe
   }
   assert.equal(ServerSecurity.verifyKeyPackage(publicPackage, bob.userId, bob.signingPublicKey), true);
 });
+
+test("rejects an identity signing key and invalid signature point", () => {
+  const { bob, publicPackage } = participants();
+  const identity = new Uint8Array(32);
+  identity[0] = 1;
+  const signature = new Uint8Array(64);
+  signature.set(identity);
+  signature.set(publicPackage.signature.subarray(32), 32);
+  const changed = new PublicKeyPackage(
+    publicPackage.packageId, publicPackage.credential, publicPackage.initPublicKey, publicPackage.leafPublicKey,
+    bob.signingPublicKey, signature,
+  );
+  assert.equal(ServerSecurity.verifyKeyPackage(changed, bob.userId, bob.signingPublicKey), false);
+  signature.fill(0, 32);
+  const weak = new PublicKeyPackage(
+    publicPackage.packageId, publicPackage.credential, publicPackage.initPublicKey, publicPackage.leafPublicKey,
+    identity, signature,
+  );
+  assert.equal(ServerSecurity.verifyKeyPackage(weak, bob.userId, identity), false);
+});

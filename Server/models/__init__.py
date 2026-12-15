@@ -10,6 +10,9 @@ from .group_invitation import GroupInvitation
 from .history_pairing import HistoryPairing
 from .key_package import KeyPackage
 from .membership_delivery import MembershipDelivery
+from .media_attachment import (
+    AttachmentPart, AttachmentRecipient, AttachmentRequestWindow, MediaAttachment, MessageAttachment,
+)
 from .message import Message
 from .package_claim import PackageClaim
 from .personal_history import HistoryBackup, HistoryEntry
@@ -17,6 +20,11 @@ from .registration_challenge import RegistrationChallenge
 from .user import User
 
 __all__ = [
+    "AttachmentPart",
+    "AttachmentRecipient",
+    "AttachmentRequestWindow",
+    "MediaAttachment",
+    "MessageAttachment",
     "ApiCredential",
     "DeviceJoinRequest",
     "GroupAccountMember",

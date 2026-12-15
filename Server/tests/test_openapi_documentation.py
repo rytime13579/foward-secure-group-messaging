@@ -22,6 +22,19 @@ def test_swagger_and_openapi_contract() -> None:
     group = "/api/groups/{group_id}"
     archive = group + "/messages/{message_ref}"
     batch = group + "/epochs/{epoch}/messages"
+    attachment_base = group + "/attachments"
+    attachment = attachment_base + "/{attachment_id}"
+    attachment_part = attachment + "/parts/{number}"
+    attachment_content = attachment + "/content"
+    attachment_routes = {
+        (attachment_base, "get"): {"200"},
+        (attachment_base, "post"): {"200", "409", "413", "415", "422"},
+        (attachment, "get"): {"200", "404"},
+        (attachment, "delete"): {"204", "404", "409"},
+        (attachment_part, "put"): {"200", "404", "408", "409", "410", "413", "415", "422"},
+        (attachment + "/complete", "post"): {"200", "404", "409", "410", "422"},
+        (attachment_content, "get"): {"200", "206", "404", "416"},
+    }
     expected: dict[tuple[str, str], tuple[str, set[int]]] = {
         (users + "/{user_id}", "put"): ("Users", {403, 404, 422}),
         (users, "get"): ("Users", set()),
@@ -97,7 +110,7 @@ def test_swagger_and_openapi_contract() -> None:
     paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
     assert {(path, method) for path, item in paths.items() for method in item} == (
         set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public}
-        | browser | set(history) | set(pairing) | set(people) | group_access
+        | browser | set(history) | set(pairing) | set(people) | group_access | set(attachment_routes)
     )
     for path, statuses in public.items():
         op = paths[path]["post"]
@@ -136,6 +149,16 @@ def test_swagger_and_openapi_contract() -> None:
         assert op["tags"] == ["People"]
         assert op["security"] == [{"APIKeyCookie": []}]
         assert statuses <= op["responses"].keys()
+
+    for (path, method), statuses in attachment_routes.items():
+        op = paths[path][method]
+        assert op["tags"] == ["Attachments"]
+        assert op["security"] == [{"APIKeyCookie": []}]
+        assert statuses | {"401", "403", "429", "503"} <= op["responses"].keys()
+
+    binary_type = "application/octet-stream"
+    assert binary_type in schema.json()["paths"][attachment_part]["put"]["requestBody"]["content"]
+    assert binary_type in schema.json()["paths"][attachment_content]["get"]["responses"]["206"]["content"]
 
     for method, model in (("put", "ArchiveReceipt"), ("get", "ArchivedMessageResponse")):
         param = next(p["schema"] for p in paths[archive][method]["parameters"] if p["name"] == "message_ref")

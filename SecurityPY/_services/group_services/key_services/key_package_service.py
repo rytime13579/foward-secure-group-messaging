@@ -2,12 +2,13 @@ from dataclasses import dataclass, replace
 from uuid import uuid4
 
 from cryptography.exceptions import InvalidSignature
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from cryptography.hazmat.primitives.asymmetric.x25519 import (
     X25519PrivateKey,
     X25519PublicKey,
 )
 
+from ...signatures import verify_ed25519
 from ....models.key_models.key_package import PrivateKeyPackage, PublicKeyPackage
 from ....models._user import _User
 
@@ -28,8 +29,8 @@ __all__ = ["_generate_packages", "_verify_package", "_consume_package", "_replen
 
 def _generate_packages(user: _User, credential: object, count: int) -> list[PublicKeyPackage]:
     """Create the requested count of packages for the user’s byte credential, store their private keys on the user, and return the signed public packages."""
-    if count < 0:
-        raise ValueError("Package count must be non-negative.")
+    if type(count) is not int or not 0 <= count <= 2**53 - 1:
+        raise ValueError("Package counts must be non-negative safe integers.")
     if not isinstance(credential, bytes):
         raise TypeError("Credential must be encoded as bytes.")
 
@@ -76,8 +77,7 @@ def _verify_package(
         return False
 
     try:
-        verifier: Ed25519PublicKey = Ed25519PublicKey.from_public_bytes(expected.signing_public_key)
-        verifier.verify(package.signature, data=package.serialize_unsigned())
+        verify_ed25519(expected.signing_public_key, package.signature, package.serialize_unsigned())
 
         probe_key: X25519PrivateKey = X25519PrivateKey.generate()
         for raw_key in (package.init_public_key, package.leaf_public_key):
@@ -103,8 +103,8 @@ def _replenish_packages(
     target_count: int,
 ) -> list[PublicKeyPackage]:
     """Use the user, credential and available count to return enough new public packages to reach the target count, storing their private counterparts locally."""
-    if available_count < 0 or target_count < 0:
-        raise ValueError("Package counts must be non-negative.")
+    if any(type(count) is not int or not 0 <= count <= 2**53 - 1 for count in (available_count, target_count)):
+        raise ValueError("Package counts must be non-negative safe integers.")
 
     return _generate_packages(
         user, credential, max(0, target_count - available_count)

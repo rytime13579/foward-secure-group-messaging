@@ -5,9 +5,10 @@ import { createInterface } from "node:readline";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
-  ClientSecurity, EPOCH_MESSAGE_LIMIT, Proposal, PublicKeyPackage, ServerSecurity,
+  ClientSecurity, decodeCommit, decodeEpochZero, decodeWelcome, EPOCH_MESSAGE_LIMIT, encodeCommit, encodeEpochZero,
+  encodeWelcome, PublicKeyPackage, ServerSecurity,
 } from "discord2-security-ts";
-import type { ApplicationMessage, GroupPolicy, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
+import type { ApplicationMessage, GroupPolicy, ManagedGroupState } from "discord2-security-ts";
 import { bytesToHex, fromPythonHex as hex, utf8 } from "../src/internal/bytes.ts";
 
 interface WireIdentity { userId: string; signingKey: string }
@@ -19,24 +20,10 @@ interface WirePackage {
   signing: string;
   signature: string;
 }
-interface WireCommit {
-  version: 1;
-  group_id: string;
-  epoch: number;
-  sender: number;
-  action: string;
-  target: number | readonly number[] | null;
-  package: WirePackage | null;
-  leaf: string;
-  nodes: { index: number; key: string; encrypted: [number, string][] }[];
-  tag: string;
-  signature: string;
-}
-interface WireWelcome { version: 1; package_id: string; secrets: string; info: string }
 interface WireMessage { group_id: string; epoch: number; encrypted_sender_data: string; ciphertext: string }
 interface GroupSummary { epoch: number; transcript: string; policy: GroupPolicy; count: number; roster: (string | null)[] }
-interface CommitReply extends GroupSummary { commit: WireCommit }
-interface AddReply extends CommitReply { welcome: WireWelcome }
+interface CommitReply extends GroupSummary { commit: string }
+interface AddReply extends CommitReply { welcome: string }
 interface PackageReply { package: WirePackage; identity: WireIdentity }
 
 function packPackage(package_: PublicKeyPackage): WirePackage {
@@ -51,51 +38,6 @@ function readPackage(package_: WirePackage): PublicKeyPackage {
   return new PublicKeyPackage(
     package_.id, hex(package_.credential), hex(package_.init), hex(package_.leaf), hex(package_.signing), hex(package_.signature),
   );
-}
-
-function packCommit(commit: SignedCommit): WireCommit {
-  const [proposal] = commit.proposals;
-  assert(proposal);
-  return {
-    version: 1, group_id: commit.groupId, epoch: commit.epoch, sender: commit.senderLeafIndex,
-    action: proposal.action, target: proposal.targetLeafIndex, package: proposal.invitee === null ? null : packPackage(proposal.invitee),
-    leaf: bytesToHex(commit.updatePath.leafPublicKey),
-    nodes: commit.updatePath.nodes.map((node) => ({
-      index: node.nodeIndex, key: bytesToHex(node.publicKey),
-      encrypted: Array.from(node.encryptedPathSecrets, ([index, secret]) => [index, bytesToHex(secret)]),
-    })),
-    tag: bytesToHex(commit.confirmationTag), signature: bytesToHex(commit.signature),
-  };
-}
-
-function readCommit(commit: WireCommit): SignedCommit {
-  assert.equal(commit.version, 1);
-  return {
-    groupId: commit.group_id, epoch: commit.epoch, senderLeafIndex: commit.sender,
-    proposals: [new Proposal(
-      commit.group_id, commit.epoch, commit.sender, commit.action,
-      commit.package === null ? null : readPackage(commit.package), commit.target,
-    )],
-    updatePath: {
-      leafPublicKey: hex(commit.leaf),
-      nodes: commit.nodes.map((node) => ({
-        nodeIndex: node.index, publicKey: hex(node.key),
-        encryptedPathSecrets: new Map(node.encrypted.map(([index, secret]) => [index, hex(secret)])),
-      })),
-    },
-    confirmationTag: hex(commit.tag), signature: hex(commit.signature),
-  };
-}
-
-function packWelcome(welcome: Welcome): WireWelcome {
-  return {
-    version: 1, package_id: welcome.packageId, secrets: bytesToHex(welcome.encryptedGroupSecrets), info: bytesToHex(welcome.encryptedGroupInfo),
-  };
-}
-
-function readWelcome(welcome: WireWelcome): Welcome {
-  assert.equal(welcome.version, 1);
-  return { packageId: welcome.package_id, encryptedGroupSecrets: hex(welcome.secrets), encryptedGroupInfo: hex(welcome.info) };
 }
 
 function packMessage(message: ApplicationMessage): WireMessage {
@@ -145,14 +87,25 @@ test("Python and TypeScript public APIs interoperate across Add, rotation and re
     const bobIdentity = { userId: "bob", signingKey: bytesToHex(bob.signingPublicKey) };
     const [bobPackage] = bob.generateKeyPackages();
     assert(bobPackage);
-    const started = await request<AddReply & { identity: WireIdentity }>("start", {
+    const started = await request<AddReply & { identity: WireIdentity; snapshot: string }>("start", {
       package: packPackage(bobPackage.publicPackage), identity: bobIdentity,
     });
-    let state = await bob.joinGroup(readWelcome(started.welcome), bobPackage.privatePackage, readIdentity(started.identity));
+    const pythonSnapshot = decodeEpochZero(hex(started.snapshot), readIdentity(started.identity).signingPublicKey);
+    assert.equal(bytesToHex(encodeEpochZero(pythonSnapshot)), started.snapshot);
+    assert.equal(bytesToHex(ServerSecurity.genesisTranscriptHash(
+      pythonSnapshot.groupId, pythonSnapshot.title, pythonSnapshot.ratchetTree.getLeaf(0).publicKey,
+      readIdentity(started.identity).signingPublicKey, pythonSnapshot.policy,
+    )), bytesToHex(pythonSnapshot.transcriptHash));
+    const localGenesis = bob.createGroup("ts-interop-snapshot", "Epoch zero 𝄞");
+    verifySummary(localGenesis, await request<GroupSummary>("snapshot", {
+      userId: "bob", snapshot: bytesToHex(encodeEpochZero(localGenesis)), identity: bobIdentity,
+    }));
+    assert.equal(bytesToHex(encodeWelcome(decodeWelcome(hex(started.welcome)))), started.welcome);
+    let state = await bob.joinGroup(decodeWelcome(hex(started.welcome)), bobPackage.privatePackage, readIdentity(started.identity));
     verifySummary(state, started);
     assert.equal(state.epoch, 1);
     assert.equal(state.policy, "equal-member");
-    assert.equal(started.commit.action, "add");
+    assert.equal(decodeCommit(hex(started.commit)).proposals[0]?.action, "add");
 
     async function fromTypeScript(plaintext: string, recipients: readonly string[]): Promise<WireMessage> {
       const before = state.epochMessageCount;
@@ -181,8 +134,13 @@ test("Python and TypeScript public APIs interoperate across Add, rotation and re
     }
 
     async function applyOnBoth(result: CommitReply, pythonContinuers: readonly string[]) {
-      const staged = await bob.processCommit(state, readCommit(result.commit));
-      assert.equal(state.epoch, result.commit.epoch);
+      const commit = decodeCommit(hex(result.commit));
+      assert.equal(bytesToHex(encodeCommit(commit)), result.commit);
+      assert.equal(bytesToHex(ServerSecurity.verifyCommit(
+        commit, state.policy, state.transcriptHash, state.requireActiveSigningKey(commit.senderLeafIndex),
+      )!), result.transcript);
+      const staged = await bob.processCommit(state, commit);
+      assert.equal(state.epoch, commit.epoch);
       state = bob.mergeCommit(state, staged);
       verifySummary(state, result);
       for (const peer of pythonContinuers) {
@@ -200,16 +158,16 @@ test("Python and TypeScript public APIs interoperate across Add, rotation and re
     const added = await bob.addMember(state, carolPackage, carolIdentity);
     state = added.state;
     assert.equal(state.epoch, 2);
-    verifySummary(state, await request<GroupSummary>("apply", { userId: "alice", commit: packCommit(added.commit) }));
+    verifySummary(state, await request<GroupSummary>("apply", { userId: "alice", commit: bytesToHex(encodeCommit(added.commit)) }));
     verifySummary(state, await request<GroupSummary>("join", {
-      userId: "carol", welcome: packWelcome(added.welcome), inviter: bobIdentity,
+      userId: "carol", welcome: bytesToHex(encodeWelcome(added.welcome)), inviter: bobIdentity,
     }));
     await fromTypeScript("Bob's group after TypeScript Commit and Welcome", ["alice", "carol"]);
     await fromPython("carol", 2, "Carol joined using a TypeScript Welcome", ["alice"]);
 
     const dana = await request<PackageReply>("package", { userId: "dana" });
     const pythonAdd = await request<AddReply>("add", { userId: "carol", package: dana.package, identity: dana.identity });
-    assert.equal(pythonAdd.commit.sender, 2);
+    assert.equal(decodeCommit(hex(pythonAdd.commit)).senderLeafIndex, 2);
     await applyOnBoth(pythonAdd, ["alice"]);
     verifySummary(state, await request<GroupSummary>("join", {
       userId: "dana", welcome: pythonAdd.welcome, inviter: carol.identity,
@@ -227,8 +185,8 @@ test("Python and TypeScript public APIs interoperate across Add, rotation and re
     assert.equal(state.rotationDue, true);
 
     const rotation = await request<CommitReply>("rotate", { userId: "dana" });
-    assert.equal(rotation.commit.action, "rotate");
-    assert.equal(rotation.commit.sender, 3);
+    assert.equal(decodeCommit(hex(rotation.commit)).proposals[0]?.action, "rotate");
+    assert.equal(decodeCommit(hex(rotation.commit)).senderLeafIndex, 3);
     await applyOnBoth(rotation, ["alice", "carol"]);
     assert.equal(state.epoch, 4);
     assert.equal(state.epochMessageCount, 0);
@@ -236,8 +194,8 @@ test("Python and TypeScript public APIs interoperate across Add, rotation and re
     await fromPython("alice", 0, "Python after rotation", ["carol", "dana"]);
 
     const removal = await request<CommitReply>("remove", { userId: "carol", leafIndex: 0 });
-    assert.equal(removal.commit.action, "remove");
-    assert.equal(removal.commit.sender, 2);
+    assert.equal(decodeCommit(hex(removal.commit)).proposals[0]?.action, "remove");
+    assert.equal(decodeCommit(hex(removal.commit)).senderLeafIndex, 2);
     await applyOnBoth(removal, ["dana"]);
     assert.equal(state.epoch, 5);
     assert.equal(state.epochMessageCount, 0);

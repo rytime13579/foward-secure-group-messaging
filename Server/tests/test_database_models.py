@@ -15,6 +15,19 @@ from Server.core.database import Base
 
 
 COLUMNS = {
+    "media_attachments": {
+        "attachment_id": "UUID", "reservation_id": "UUID", "group_id": "TEXT", "account_id": "UUID",
+        "device_id": "TEXT", "storage_key": "TEXT", "plaintext_bytes": "BIGINT", "ciphertext_bytes": "BIGINT",
+        "actual_bytes": "BIGINT", "ciphertext_digest": "BYTEA", "format_version": "INTEGER", "chunk_bytes": "INTEGER",
+        "state": "TEXT", "upload_id": "TEXT", "created_at": "TIMESTAMP WITH TIME ZONE",
+        "expires_at": "TIMESTAMP WITH TIME ZONE", "completed_at": "TIMESTAMP WITH TIME ZONE",
+        "storage_write_until": "TIMESTAMP WITH TIME ZONE", "cleanup_after": "TIMESTAMP WITH TIME ZONE", "cleanup_reason": "TEXT",
+    },
+    "attachment_parts": {"attachment_id": "UUID", "number": "INTEGER", "size_bytes": "INTEGER", "digest": "BYTEA",
+                         "etag": "TEXT"},
+    "message_attachments": {"group_id": "TEXT", "message_id": "UUID", "position": "INTEGER", "attachment_id": "UUID"},
+    "attachment_recipients": {"attachment_id": "UUID", "account_id": "UUID"},
+    "attachment_request_windows": {"account_id": "UUID", "minute": "BIGINT", "requests": "INTEGER"},
     "group_account_members": {"group_id": "TEXT", "account_id": "UUID"},
     "device_join_requests": {"request_id": "UUID", "group_id": "TEXT", "account_id": "UUID",
                              "device_id": "TEXT", "package_id": "TEXT", "status": "TEXT", "joined_epoch": "BIGINT"},
@@ -116,6 +129,8 @@ COLUMNS = {
 }
 
 NULLABLE = {
+    "media_attachments": {"actual_bytes", "upload_id", "completed_at", "storage_write_until", "cleanup_after", "cleanup_reason"},
+    "attachment_parts": {"etag"},
     "device_join_requests": {"joined_epoch"},
     "group_epochs": {"transcript_hash", "committer_user_id", "previous_message_count"},
     "history_pairings": {"approver_session", "response_key", "ciphertext"},
@@ -132,6 +147,11 @@ NULLABLE = {
 }
 
 PRIMARY_KEYS = {
+    "media_attachments": ("attachment_id",),
+    "attachment_parts": ("attachment_id", "number"),
+    "message_attachments": ("group_id", "message_id", "position"),
+    "attachment_recipients": ("attachment_id", "account_id"),
+    "attachment_request_windows": ("account_id",),
     "group_account_members": ("group_id", "account_id"),
     "device_join_requests": ("request_id",),
     "friend_requests": ("request_id",),
@@ -164,6 +184,19 @@ EPOCH_REFERENCE = (
 )
 
 FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
+    "media_attachments": {
+        (("group_id", "chat_groups.group_id"),),
+        (("account_id", "browser_devices.account_id"), ("device_id", "browser_devices.device_id")),
+    },
+    "attachment_parts": {(("attachment_id", "media_attachments.attachment_id"),)},
+    "message_attachments": {
+        (("group_id", "messages.group_id"), ("message_id", "messages.message_id")),
+        (("group_id", "media_attachments.group_id"), ("attachment_id", "media_attachments.attachment_id")),
+    },
+    "attachment_recipients": {
+        (("attachment_id", "media_attachments.attachment_id"),), (("account_id", "browser_accounts.account_id"),),
+    },
+    "attachment_request_windows": {(("account_id", "browser_accounts.account_id"),)},
     "group_account_members": {(("group_id", "chat_groups.group_id"),), (("account_id", "browser_accounts.account_id"),)},
     "device_join_requests": {
         (("group_id", "chat_groups.group_id"),), (("account_id", "browser_accounts.account_id"),),
@@ -236,6 +269,11 @@ def test_all_models_use_shared_metadata() -> None:
     assert set(Base.metadata.tables) == set(COLUMNS)
 
     classes = (
+        models.MediaAttachment,
+        models.AttachmentPart,
+        models.MessageAttachment,
+        models.AttachmentRecipient,
+        models.AttachmentRequestWindow,
         models.GroupAccountMember,
         models.DeviceJoinRequest,
         models.FriendRequest,

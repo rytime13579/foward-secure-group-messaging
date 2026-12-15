@@ -267,12 +267,59 @@ input, select {
 .composer {
   flex: none;
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 8px;
+  max-block-size: 46%;
+  overflow: auto;
   margin: 0;
   padding: 12px 24px;
   border-block-start: 1px solid var(--line);
   max-inline-size: none;
 }
+
+.composer-controls {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+}
+.composer-controls input { min-width: 0; }
+.composer-attachments, .transfer-files {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.composer-attachments li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 0;
+  border-block-end: 1px solid var(--line);
+}
+.composer-attachments img {
+  inline-size: 56px;
+  block-size: 42px;
+  object-fit: contain;
+}
+.composer-attachments .media-details { flex: 1; }
+.media-details { display: grid; gap: 2px; min-width: 0; overflow-wrap: anywhere; }
+.media-details span { color: var(--muted); font-size: 0.875rem; }
+.received-media, .attachment-feedback {
+  display: grid;
+  gap: 6px;
+  margin-block-start: 6px;
+  padding: 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.attachment-feedback p { margin: 0; }
+.attachment-feedback button { justify-self: start; }
+.media-actions, .media-progress { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+.media-progress label, .attachment-feedback label { display: grid; gap: 4px; }
+.media-progress progress, .attachment-feedback progress { max-width: 100%; accent-color: var(--green); }
+.received-image, .received-video { display: block; max-inline-size: 100%; max-block-size: 280px; }
+.attachment-full-image { max-inline-size: 94vw; max-block-size: 94dvh; }
+.attachment-full-image form { margin: 0 0 8px; }
+.attachment-full-image img { display: block; max-inline-size: 100%; max-block-size: 78dvh; }
 
 .member-panel {
   overflow: auto;

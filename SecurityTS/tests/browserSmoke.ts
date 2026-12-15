@@ -1,4 +1,7 @@
-import { ClientSecurity, ServerSecurity, decodeEpochZero, encodeEpochZero } from "discord2-security-ts";
+import {
+  ClientSecurity, DEFAULT_ATTACHMENT_CHUNK_BYTES, ServerSecurity, decodeEpochZero, decryptAttachmentBlob, encodeEpochZero,
+  encryptAttachmentBlob, parseAttachmentDescriptor,
+} from "discord2-security-ts";
 
 function device(userId: string): ClientSecurity {
   return new ClientSecurity(userId, userId, crypto.getRandomValues(new Uint8Array(32)));
@@ -14,6 +17,21 @@ export async function runBrowserSmoke(): Promise<void> {
   for (const name of ["Buffer", "process", "require"]) {
     check(!(name in globalThis), "Unexpected Node global: " + name);
   }
+
+  const image = new File([Uint8Array.of(0, 255, 128, 1)], "synthetic.png", { type: "image/png" });
+  const attachment = { group_id: "browser-security-smoke", attachment_id: crypto.randomUUID() };
+  const encrypted: BlobPart[] = [];
+  const sender = await encryptAttachmentBlob(image, {
+    ...attachment, filename: image.name, mime_type: image.type, attachment_type: "image",
+    plaintext_bytes: image.size, chunk_bytes: DEFAULT_ATTACHMENT_CHUNK_BYTES,
+  }, (part) => { encrypted.push(new Uint8Array(part)); });
+  const descriptor = parseAttachmentDescriptor(sender.descriptor(crypto.randomUUID()));
+  let sawPlaintext = false;
+  await decryptAttachmentBlob(new Blob(encrypted), descriptor, attachment, (chunk) => {
+    check(chunk.join(",") === "0,255,128,1", "Browser attachment decryption changed the binary plaintext.");
+    sawPlaintext = true;
+  });
+  check(sawPlaintext, "Browser attachment decryption emitted no data.");
 
   const alice = device("alice");
   const bob = device("bob");

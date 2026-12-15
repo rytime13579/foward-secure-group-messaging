@@ -1,5 +1,7 @@
 import { BrowserAuthError, request } from "./browserAuth";
 import { base64, unbase64 } from "./membershipCodec";
+import { validateMessageAttachments } from "./messageContent";
+import type { MessageContent } from "./messageContent";
 
 interface Backup {
   version: number;
@@ -17,12 +19,11 @@ interface RemoteEntry extends HistoryUpload {
   sequence: number;
 }
 
-export interface PersonalMessage {
+export interface PersonalMessage extends MessageContent {
   id: string;
   group: string;
   title: string;
   sender: string;
-  text: string;
   index: number;
 }
 
@@ -80,14 +81,19 @@ async function messageId(key: CryptoKey, group: string, id: string): Promise<str
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
 }
 
-function isPersonalMessage(value: unknown): value is PersonalMessage {
-  return value !== null && typeof value === "object"
+function parsePersonalMessage(value: unknown): PersonalMessage {
+  if (!(value !== null && typeof value === "object"
     && "id" in value && typeof value.id === "string"
     && "group" in value && typeof value.group === "string"
     && "title" in value && typeof value.title === "string"
     && "sender" in value && typeof value.sender === "string"
     && "text" in value && typeof value.text === "string"
-    && "index" in value && Number.isSafeInteger(value.index);
+    && "index" in value && typeof value.index === "number" && Number.isSafeInteger(value.index) && value.index > 0)) {
+    throw new Error("Invalid personal history entry.");
+  }
+  const attachments = "attachments" in value ? validateMessageAttachments(value.attachments, value.group) : [];
+  return { id: value.id, group: value.group, title: value.title, sender: value.sender,
+    text: value.text, index: value.index, ...(attachments.length ? { attachments } : {}) };
 }
 
 export class PersonalHistory {
@@ -220,7 +226,7 @@ export class PersonalHistory {
     const idKey = this.#messageIdKey;
     if (!key || !idKey) throw new Error("Unlock personal history first.");
     const id = await messageId(idKey, message.group, message.id);
-    const ciphertext = await seal(key, this.context("entry", version, id), message);
+    const ciphertext = await seal(key, this.context("entry", version, id), parsePersonalMessage(message));
     return { message_id: id, key_version: version, ciphertext };
   }
 
@@ -239,8 +245,10 @@ export class PersonalHistory {
         if (entry.key_version > this.#version) await this.refresh();
         const key = this.#importedKeys[entry.key_version - 1];
         if (!key) throw new Error("A saved message needs an unavailable history key.");
-        const message = await open(key, this.context("entry", entry.key_version, entry.message_id), entry.ciphertext);
-        if (!isPersonalMessage(message) || await messageId(idKey, message.group, message.id) !== entry.message_id) {
+        const message = parsePersonalMessage(await open(
+          key, this.context("entry", entry.key_version, entry.message_id), entry.ciphertext,
+        ));
+        if (await messageId(idKey, message.group, message.id) !== entry.message_id) {
           throw new Error("Invalid personal history entry.");
         }
         this.#messages.push(message);

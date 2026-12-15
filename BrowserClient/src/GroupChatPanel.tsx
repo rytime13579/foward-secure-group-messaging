@@ -7,6 +7,9 @@ import type { BrowserSession } from "./chat/browserAuth";
 import type { Person } from "./chat/people";
 import { CreateGroupDialog } from "./CreateGroupDialog";
 import { BrowserSignInRequests } from "./BrowserSignIn";
+import { AttachmentComposer } from "./AttachmentComposer";
+import { ReceivedMedia } from "./ReceivedMedia";
+import { useAttachmentTransfers } from "./chat/useAttachmentTransfers";
 import { GroupMembers } from "./GroupMembers";
 import { HistoryRestore } from "./HistoryRestore";
 import { Settings } from "./Settings";
@@ -188,6 +191,14 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
     }
   }
 
+  const mediaTransfers = useAttachmentTransfers(chat, () => {
+    if (!chat) return;
+    void chat.sync().then(setView, (problem: unknown) => {
+      if (problem instanceof BrowserAuthError && problem.status === 401) sessionEnded();
+    });
+    void chat.syncHistory().then((next) => { if (next) setHistory(next); });
+  }, sessionEnded);
+
   function submit(event: FormEvent<HTMLFormElement>, field: string, action: (service: GroupChat, value: string) => Promise<void>) {
     event.preventDefault();
     const form = event.currentTarget;
@@ -344,6 +355,10 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                       {history.messages.map((message) => (
                         <li key={message.group + "/" + message.id}>
                           <strong>{message.title}</strong>{" "}<span>{message.text}</span>
+                          {page === "Settings" && chat && message.attachments?.map((attachment) => (
+                            <ReceivedMedia key={attachment.storage_id} chat={chat} groupId={message.group}
+                              value={attachment} autoImages={false} />
+                          ))}
                         </li>
                       ))}
                     </ol>
@@ -392,7 +407,10 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                       <li key={entry.id}>
                         <strong>{senderNames?.get(entry.sender) ?? (entry.sender === deviceId ? username : "Device " + entry.sender)}</strong>
                         <p><span>{entry.text}</span>{entry.failed ? " (not sent)" : entry.index === null ? " (pending)" : ""}</p>
-                        {entry.failed && group.epoch !== null && group.epoch > entry.epoch && (
+                        {page === "Chat" && chat && entry.index !== null && entry.attachments?.map((attachment) => (
+                          <ReceivedMedia key={attachment.storage_id} chat={chat} groupId={group.id} value={attachment} />
+                        ))}
+                        {entry.failed && !entry.attachments?.length && group.epoch !== null && group.epoch > entry.epoch && (
                           <button type="button" disabled={busy} onClick={() => void perform((service) => service.recoverSend(group.id, entry.id))}>
                             Recover send
                           </button>
@@ -401,17 +419,9 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                     ))}
                   </ol>
                 </div>
-                <form className="composer" onSubmit={(event) => {
-                  if (group.epoch === null) {
-                    event.preventDefault();
-                    return;
-                  }
-                  submit(event, "message", (service, value) => service.send(group.id, value));
-                }}>
-                  <input aria-label="Message" name="message" placeholder="Write a message" required
-                    disabled={!chat || busy || group.epoch === null} />
-                  <button className="primary" disabled={!chat || busy || group.epoch === null}>Send</button>
-                </form>
+                <AttachmentComposer chat={chat} groupId={group.id} busy={busy} canSend={group.epoch !== null}
+                  revision={timeline.length} transfers={mediaTransfers}
+                  sendText={(text) => perform((service) => service.send(group.id, text))} />
               </section>
               <section className="member-panel" aria-labelledby="members-heading">
                 <GroupMembers key={"members-" + group.id} group={group} session={session} active={page === "Chat"}

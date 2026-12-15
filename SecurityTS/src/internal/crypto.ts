@@ -37,7 +37,15 @@ export function signEd25519(seed: Bytes, data: Bytes): Bytes {
 export function verifyEd25519(key: Bytes, signature: Bytes, data: Bytes): boolean {
   if (key.length !== 32) throw new RangeError("Expected a 32-byte Ed25519 public key.");
   if (signature.length !== 64) return false;
-  // Use RFC 8032 decoding, rather than Noble's consensus-oriented ZIP 215 default.
+  // Require canonical, nonidentity prime-order points before verifying.
+  for (const encoded of [key, signature.subarray(0, 32)]) {
+    try {
+      const point = ed25519.Point.fromBytes(encoded, false);
+      if (point.is0() || !point.isTorsionFree()) return false;
+    } catch {
+      return false;
+    }
+  }
   return ed25519.verify(signature, data, key, { zip215: false });
 }
 

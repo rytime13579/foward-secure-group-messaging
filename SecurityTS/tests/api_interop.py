@@ -17,6 +17,8 @@ from SecurityPY import (
     PublicKeyPackage,
     ServerSecurity,
     TrustedIdentity,
+    decode_epoch_zero,
+    encode_epoch_zero,
 )
 from SecurityPY.membership_wire import decode_commit, decode_welcome, encode_commit, encode_welcome
 
@@ -65,7 +67,7 @@ def identity(value: object) -> TrustedIdentity:
 
 
 def artifact(value: object) -> bytes:
-    return dumps(value, separators=(",", ":")).encode()
+    return bytes.fromhex(text(value))
 
 
 def json_object(value: bytes) -> object:
@@ -83,8 +85,8 @@ def group_summary(state: ManagedGroupState) -> dict[str, object]:
 def add_result(result: AddMemberResult) -> dict[str, object]:
     return {
         **group_summary(result.state),
-        "commit": json_object(encode_commit(result.commit)),
-        "welcome": json_object(encode_welcome(result.welcome)),
+        "commit": encode_commit(result.commit).hex(),
+        "welcome": encode_welcome(result.welcome).hex(),
     }
 
 
@@ -129,6 +131,7 @@ class PythonPeers:
         self.states["alice"] = result.state
         return {
             **add_result(result),
+            "snapshot": encode_epoch_zero(genesis).hex(),
             "identity": {"userId": "alice", "signingKey": alice.signing_public_key.hex()},
         }
 
@@ -139,19 +142,33 @@ class PythonPeers:
         name = text(request["userId"])
         if operation == "package":
             return self.package(name)
+        if operation == "snapshot":
+            snapshot = artifact(request["snapshot"])
+            restored = decode_epoch_zero(snapshot, identity(request["identity"]).signing_public_key)
+            assert encode_epoch_zero(restored) == snapshot
+            return group_summary(restored)
         device = self.devices[name]
         if operation == "join":
-            welcome = decode_welcome(artifact(request["welcome"]))
+            wire = artifact(request["welcome"])
+            welcome = decode_welcome(wire)
+            assert encode_welcome(welcome) == wire
             state = device.join_group(welcome, self.packages[name].private_package, identity(request["inviter"]))
             self.states[name] = state
             return group_summary(state)
 
         state = self.states[name]
         if operation == "apply":
-            commit = decode_commit(artifact(request["commit"]))
+            wire = artifact(request["commit"])
+            commit = decode_commit(wire)
+            assert encode_commit(commit) == wire
+            next_hash = ServerSecurity.verify_commit(
+                commit, policy=state.policy, transcript_hash=state.transcript_hash,
+                expected_signing_key=state.require_active_signing_key(commit.sender_leaf_index),
+            )
             staged = device.process_commit(state, commit)
             assert state.epoch == commit.epoch
             self.states[name] = device.merge_commit(state, staged)
+            assert self.states[name].transcript_hash == next_hash
             return group_summary(self.states[name])
         if operation == "add":
             result = device.add_member(state, public_package(request["package"]), identity(request["identity"]))
@@ -160,11 +177,11 @@ class PythonPeers:
         if operation == "rotate":
             rotated = device.rotate_epoch(state)
             self.states[name] = rotated.state
-            return {**group_summary(rotated.state), "commit": json_object(encode_commit(rotated.commit))}
+            return {**group_summary(rotated.state), "commit": encode_commit(rotated.commit).hex()}
         if operation == "remove":
             removed = device.remove_member(state, integer(request["leafIndex"]))
             self.states[name] = removed.state
-            return {**group_summary(removed.state), "commit": json_object(encode_commit(removed.commit))}
+            return {**group_summary(removed.state), "commit": encode_commit(removed.commit).hex()}
         if operation == "send":
             before = state.epoch_message_count
             sent = device.encrypt_message(state, text(request["plaintext"]))

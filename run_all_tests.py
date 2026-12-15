@@ -22,7 +22,8 @@ from uuid import uuid4
 
 ROOT = Path(__file__).resolve().parent
 PYTEST = (sys.executable, "-m", "pytest", "-q", "-ra")
-DATABASE_SUITES = ("Server/tests",)
+MEDIA_OFFLINE_SUITES = ("Server/tests/test_media_storage.py", "Server/tests/test_attachment_configuration.py")
+DATABASE_SUITES = ("Server/tests", *(f"--ignore={suite}" for suite in MEDIA_OFFLINE_SUITES))
 BROWSER_INTEGRATION_SUITE = (sys.executable, "-m", "BrowserClient.tests.serve_auth")
 
 
@@ -32,6 +33,10 @@ NPM_PACKAGES = ("SecurityTS", "BrowserClient")
 NPM_DEPS = tuple(f"{name} dependency installation" for name in NPM_PACKAGES)
 CHROMIUM = "Configured Chromium executable"
 PLAYWRIGHT = "Playwright Chromium installation"
+MEDIA_OFFLINE = "Offline media storage tests"
+LOCAL_CA = "Local Caddy CA retrieval tests"
+MEDIA_LIVE = "Media server integration tests"
+MEDIA_BROWSER = "BrowserClient integration with development Garage"
 SECURITY_PY = "SecurityPY tests"
 COMPOSE_VERSION = "Docker Compose version"
 POSTGRES_START = "PostgreSQL Compose startup"
@@ -51,7 +56,8 @@ WEB_CHECKS = (
     ("SecurityTS browser TypeScript", ("run", "typecheck:browser"), "SecurityTS"),
 )
 CHECKS = (
-    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, SECURITY_PY, COMPOSE_VERSION, POSTGRES_START,
+    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, LOCAL_CA, MEDIA_OFFLINE, MEDIA_LIVE, MEDIA_BROWSER,
+    SECURITY_PY, COMPOSE_VERSION, POSTGRES_START,
     POSTGRES_PORT, POSTGRES_CREATE, POSTGRES, POSTGRES_CLEANUP, POSTGRES_FALLBACK, HTTPS,
     *(label for label, _, _ in WEB_CHECKS), BASEDPYRIGHT,
 )
@@ -190,10 +196,13 @@ def run_command(
     return result
 
 
-def check(label: str, command: Sequence[str], env: Mapping[str, str], report: Report, *, cwd: Path = ROOT) -> bool:
+def check(
+    label: str, command: Sequence[str], env: Mapping[str, str], report: Report, *,
+    cwd: Path = ROOT, timeout: int | None = None,
+) -> bool:
     try:
-        _ = run_command(label, command, env, report, cwd=cwd)
-    except (OSError, subprocess.CalledProcessError):
+        _ = run_command(label, command, env, report, cwd=cwd, timeout=timeout)
+    except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
         return False
     return True
 
@@ -277,13 +286,7 @@ def run_database_suites(env: Mapping[str, str], report: Report) -> bool:
         return passed and cleaned
 
 
-def install_test_dependencies(npm: str, env: Mapping[str, str], report: Report, *, with_browser_deps: bool) -> bool:
-    if not check(PYTHON_DEPS, (
-        sys.executable, "-m", "pip", "install", "-r", "Server/requirements-dev.txt", "basedpyright",
-    ), env, report):
-        print("Use a Python virtual environment with pip, then rerun this command.", file=sys.stderr)
-        return False
-
+def install_web_test_dependencies(npm: str, env: Mapping[str, str], report: Report, *, with_browser_deps: bool) -> bool:
     # BrowserClient references SecurityTS as a local npm package.
     for name, label in zip(NPM_PACKAGES, NPM_DEPS, strict=True):
         if not check(label, (npm, "ci"), env, report, cwd=ROOT / name):
@@ -317,6 +320,7 @@ def run_web_suites(npm: str, env: Mapping[str, str], report: Report) -> bool:
 
 class Options(argparse.Namespace):
     with_browser_deps: bool = False
+    with_media_server: bool = False
 
 
 def main() -> int:
@@ -324,6 +328,10 @@ def main() -> int:
     _ = parser.add_argument(
         "--with-browser-deps", action="store_true",
         help="Ask Playwright to also install Chromium system libraries on supported platforms.",
+    )
+    _ = parser.add_argument(
+        "--with-media-server", action="store_true",
+        help="Run live Garage tests against the configured development or testing bucket.",
     )
     options = Options()
     _ = parser.parse_args(namespace=options)
@@ -342,6 +350,34 @@ def main() -> int:
 
 
 def run_tests(options: Options, report: Report) -> int:
+    if not options.with_media_server:
+        report.results[MEDIA_LIVE] = Result("skipped", "enable with --with-media-server")
+        report.results[MEDIA_BROWSER] = Result("skipped", "enable with --with-media-server")
+
+    media_env = {name: value for name, value in os.environ.items() if name.startswith("MEDIA_STORAGE_")}
+    env = {name: value for name, value in os.environ.items() if name not in media_env and not name.startswith("MEDIA_ATTACHMENT_")}
+    env["RUN_POSTGRES_TESTS"] = "0"
+    _ = env.setdefault("PYTHONUNBUFFERED", "1")
+    for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED",
+                "SERVER_BROWSER_ORIGIN", "SERVER_BROWSER_SESSION_SECONDS"):
+        _ = env.pop(key, None)
+    if not check(PYTHON_DEPS, (
+        sys.executable, "-m", "pip", "install", "-r", "Server/requirements-dev.txt", "basedpyright",
+    ), env, report):
+        print("Use a Python virtual environment with pip, then rerun this command.", file=sys.stderr)
+        report.block_remaining(f"{PYTHON_DEPS} failed", except_checks=(POSTGRES_CLEANUP, POSTGRES_FALLBACK))
+        return 1
+
+    results = [
+        check(LOCAL_CA, [*PYTEST, "tests/test_get_ca_certificate.py"], env, report),
+        check(MEDIA_OFFLINE, [*PYTEST, *MEDIA_OFFLINE_SUITES], env, report),
+    ]
+    if options.with_media_server:
+        results.append(check(
+            MEDIA_LIVE, [*PYTEST, "--no-showlocals", "Server/tests/media_server_integration.py"],
+            dict(env, **media_env), report, timeout=120,
+        ))
+
     npm = which("npm.cmd" if os.name == "nt" else "npm")
     if npm is None:
         message = "Install Node.js and npm, then rerun this command."
@@ -351,22 +387,19 @@ def run_tests(options: Options, report: Report) -> int:
         return 1
     report.results[NPM] = Result("passed", npm)
 
-    env = dict(os.environ, RUN_POSTGRES_TESTS="0")
-    _ = env.setdefault("PYTHONUNBUFFERED", "1")
-    for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED",
-                "SERVER_BROWSER_ORIGIN", "SERVER_BROWSER_SESSION_SECONDS"):
-        _ = env.pop(key, None)
-    if not install_test_dependencies(npm, env, report, with_browser_deps=options.with_browser_deps):
-        failed = next(label for label, result in report.results.items() if result.status == "failed")
+    if not install_web_test_dependencies(npm, env, report, with_browser_deps=options.with_browser_deps):
+        failed = next(reversed(report.results))
         report.block_remaining(f"{failed} failed", except_checks=(POSTGRES_CLEANUP, POSTGRES_FALLBACK))
         return 1
-    results = [
+    if options.with_media_server:
+        results.append(check(MEDIA_BROWSER, (*BROWSER_INTEGRATION_SUITE, "--live-media"), dict(env, **media_env), report))
+    results.extend([
         check(SECURITY_PY, [*PYTEST, "SecurityPY/tests"], env, report),
         run_database_suites(env, report),
         check(HTTPS, BROWSER_INTEGRATION_SUITE, env, report),
         run_web_suites(npm, env, report),
         check(BASEDPYRIGHT, [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env, report),
-    ]
+    ])
     return 0 if all(results) else 1
 
 

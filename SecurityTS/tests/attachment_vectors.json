@@ -1,0 +1,45 @@
+[
+  {
+    "name": "single",
+    "metadata": {
+      "group_id": "chat/群",
+      "attachment_id": "740fb11c-89ef-41da-b126-f758e621be4b",
+      "filename": "fixture.mp4",
+      "mime_type": "video/mp4",
+      "attachment_type": "video",
+      "chunk_bytes": 5242880,
+      "plaintext_bytes": 10
+    },
+    "storage_id": "a6c32ba9-e497-4fd2-9f9c-93ec91748d60",
+    "key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+    "nonce_prefix": "b0b1b2b3b4b5b6b7",
+    "tail_plaintext": "00ff1080766964656f00",
+    "part_sha256": [
+      "6886ac4ec92f3f9669724d5ce194d6c62374820859d59d14ee019c621ac02caf"
+    ],
+    "ciphertext_sha256": "6886ac4ec92f3f9669724d5ce194d6c62374820859d59d14ee019c621ac02caf",
+    "single_ciphertext": "4432415400000001740fb11c89ef41dab126f758e621be4bb0b1b2b3b4b5b6b70000000ac4b7af78f005ec02fe052b871202642132b5478c92b78ab67391"
+  },
+  {
+    "name": "multipart",
+    "metadata": {
+      "group_id": "chat/群",
+      "attachment_id": "740fb11c-89ef-41da-b126-f758e621be4b",
+      "filename": "fixture.mp4",
+      "mime_type": "video/mp4",
+      "attachment_type": "video",
+      "chunk_bytes": 5242880,
+      "plaintext_bytes": 5242890
+    },
+    "storage_id": "a6c32ba9-e497-4fd2-9f9c-93ec91748d60",
+    "key": "202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f",
+    "nonce_prefix": "c0c1c2c3c4c5c6c7",
+    "tail_plaintext": "00ff1080766964656f00",
+    "part_sha256": [
+      "1cdcefdc6c9ef49d39a293ed203fe504b132ca0edb2088d20c612367553fc164",
+      "9d26904a487ea483e6c697bdc0c5efd6cd9afccb270e701c1e396c35820e5aeb"
+    ],
+    "ciphertext_sha256": "e1b00342911b39cbceb1c2d9fd20fe4080514f51069162bc88744af1f5610286",
+    "prefix_fill": 165
+  }
+]
