@@ -1,4 +1,8 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from secrets import token_urlsafe
+from threading import Barrier
 from time import monotonic, sleep
 from uuid import uuid4
 
@@ -14,6 +18,7 @@ from Server.models import (
     BrowserDevice, BrowserSession, ChatGroup, GroupAccountMember, VoiceCall, VoiceDismissal,
     VoiceParticipant, VoiceRequestWindow,
 )
+from Server.models.api_credential import digest_api_token
 from Server.schemas.voice import VoicePeer
 from Server.services import group_access, voice_maintenance
 from Server.services.groups import store_epoch
@@ -21,7 +26,7 @@ from Server.services.groups import store_epoch
 from .test_browser_auth import HEADERS, ORIGIN, browser_settings as browser_settings
 from .test_group_registration_and_epoch_roster import race
 from .test_user_directory_and_key_packages import engine as engine
-from .voice_support import GROUP, Room, freeze_minute, limits, room as room
+from .voice_support import Device, GROUP, Room, browser, freeze_minute, group, limits, room as room
 
 OTHER = "/api/groups/other/calls"
 
@@ -87,6 +92,33 @@ def test_session_approval_membership_roster_and_request_guards(room: Room, engin
     assert room.sibling.post(c, call, "join").status_code == 401
     assert c.post(f"/api/calls/{uuid4()}/join", headers=a.headers).status_code == 404
     assert c.post("/api/calls/no/join", headers=a.headers).status_code == 422
+
+
+def test_legacy_device_roster_and_session_ownership(room: Room, engine: Engine) -> None:
+    c, a, b = room.client, room.alice, room.bob
+    alternative = replace(a, session_id=uuid4(), token=token_urlsafe(32))
+    with Session(engine) as db, db.begin():
+        db.add(BrowserSession(
+            session_id=alternative.session_id, device_id=a.device_id, account_id=a.account_id,
+            token_digest=digest_api_token(alternative.token), expires_at=datetime.now(UTC) + timedelta(hours=1),
+        ))
+        db.add(ChatGroup(group_id="legacy", group_name="Legacy", founder_user_id=a.device_id, policy="legacy"))
+        db.flush()
+        store_epoch(db, "legacy", 0, [a.device_id, b.device_id, room.unapproved.device_id])
+    path = "/api/groups/legacy/calls"
+    call = a.start(c, path)
+    assert call.participation
+    assert alternative.active(c, path)[0].participation is None
+    assert alternative.post(c, call, "join").status_code == 409
+    assert alternative.post(c, call, "turn-credentials").status_code == 403
+    assert alternative.leave(c, call, call.participation).status_code == 204
+    assert a.active(c, path)[0].participation == call.participation
+    assert room.unapproved.post(c, call, "join").status_code == 404
+    _ = b.join(c, call)
+    with Session(engine) as db, db.begin():
+        store_epoch(db, "legacy", 1, [a.device_id])
+    assert b.post(c, call, "join").status_code == 404
+    assert a.active(c, path)[0].participant_count == 1
 
 
 @pytest.mark.parametrize("engine", ["sqlite", "postgres"], indirect=True)
@@ -192,6 +224,26 @@ def test_creation_join_capacity_and_final_departure_races(room: Room, monkeypatc
     assert results[0].status_code == 204 and results[1].status_code in (200, 409)
     active = creator.active(c)
     assert ([v.participant_count for v in active] == ([1] if results[1].status_code == 200 else []))
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_default_twenty_device_capacity_under_load(room: Room, engine: Engine) -> None:
+    with Session(engine) as db, db.begin():
+        candidates = [browser(db, f"guest-{i}") for i in range(24)]
+        group(db, "crowded", room.alice, *candidates)
+    call = room.alice.start(room.client, "/api/groups/crowded/calls")
+    gate = Barrier(len(candidates))
+
+    def attempt(device: Device) -> int:
+        _ = gate.wait(timeout=10)
+        return device.post(room.client, call, "join").status_code
+
+    with ThreadPoolExecutor(max_workers=len(candidates)) as pool:
+        results = list(pool.map(attempt, candidates))
+    assert results.count(200) == 19 and results.count(409) == 5
+    roster = room.client.get(f"/api/calls/{call.call_id}/participants", headers=room.alice.headers)
+    peers = TypeAdapter(list[VoicePeer]).validate_json(roster.content)
+    assert len(peers) == len({peer.device_id for peer in peers}) == len({peer.generation for peer in peers}) == 20
 
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)

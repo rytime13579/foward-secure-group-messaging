@@ -319,6 +319,48 @@ def test_scope_authentication_replay_and_signal_budget(live: Room, monkeypatch: 
 
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_private_three_peer_mesh_uses_one_sender_sequence(live: Room) -> None:
+    with pair(live) as (call, owner, peer, alice, bob):
+        joined = live.carol.join(live.client, call)
+        with connect(live.client, live.carol) as carol:
+            third = bind(carol, call, joined)
+            for socket in (alice, bob):
+                for kind in ("voice.participant.joined", "voice.participant.ready"):
+                    notice = event(socket)
+                    assert isinstance(notice, PeerNotice) and notice.type == kind
+            for seq, target, socket in ((1, peer, bob), (2, third, carol), (3, peer, bob)):
+                signal = message(call, owner, target, seq)
+                alice.send_text(signed(live.alice, signal))
+                received = event(socket)
+                assert isinstance(received, SignedSignal) and received.signal == signal
+            # A valid signature to another participant cannot reuse sequence 3.
+            alice.send_text(signed(live.alice, message(call, owner, third, 3)))
+            assert event(alice) == Rejected(code="rejected")
+            final = message(call, peer, third, 1)
+            bob.send_text(signed(live.bob, final))
+            received = event(carol)
+            assert isinstance(received, SignedSignal) and received.signal == final
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_signaling_byte_limit_survives_reconnect(live: Room, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ = freeze_minute(monkeypatch)
+    limits(monkeypatch, signal_bytes_per_minute=65536)
+    large = {"sdp": SDP + ("a=x-padding:" + "x" * 300 + "\r\n") * 90}
+    with pair(live) as (call, owner, peer, alice, bob):
+        for seq in (1, 2):
+            offer = replace(message(call, owner, peer, seq), payload=large)
+            alice.send_text(signed(live.alice, offer))
+            assert isinstance(event(bob), SignedSignal)
+        with connect(live.client, live.alice) as replacement:
+            recovered = bind(replacement, call, owner)
+            assert isinstance(event(bob), PeerNotice)
+            offer = replace(message(call, recovered, peer, 1), payload=large)
+            replacement.send_text(signed(live.alice, offer))
+            assert event(replacement) == Rejected(code="rate_limited")
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
 def test_disconnect_rebind_and_rejoin_reject_delayed_frames(live: Room, engine: Engine) -> None:
     c, a, b = live.client, live.alice, live.bob
     call = a.start(c)
