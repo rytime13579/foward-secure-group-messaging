@@ -1,0 +1,65 @@
+from typing import Annotated
+from uuid import UUID
+
+from fastapi import APIRouter, Query, Response
+
+from ..schemas.voice import ActiveCalls, CallView, VoicePeer
+from ..services import voice
+from .browser_auth import BrowserRoute, Cookie
+from .groups import Database, GroupId
+
+router = APIRouter(
+    tags=["Voice"], route_class=BrowserRoute,
+    responses={
+        401: {"description": "Invalid or expired browser session"},
+        403: {"description": "Approved device, current membership and same-origin writes required"},
+        404: {"description": "Unknown or inaccessible call"},
+        409: {"description": "Call ended, slot occupied or participation limit reached"},
+        429: {"description": "Voice request budget exhausted"},
+        503: {"description": "Voice service temporarily unavailable"},
+    },
+)
+
+
+@router.post("/groups/{group_id}/calls")
+def start_call(group_id: GroupId, db: Database, token: Cookie, slot: Annotated[int, Query(ge=1, le=8)] = 1) -> CallView:
+    """Start and join. A retry by the same participating creator returns the active call."""
+    with voice.access(db, token, group_id, admission=True) as caller:
+        return voice.start(db, caller, slot)
+
+
+@router.get("/groups/{group_id}/calls/active")
+def active_calls(group_id: GroupId, db: Database, token: Cookie) -> ActiveCalls:
+    """Return active slots, this device's dismissal state and this session's participation."""
+    with voice.access(db, token, group_id) as caller:
+        return voice.active(db, caller)
+
+
+@router.post("/calls/{call_id}/join")
+def join_call(call_id: UUID, db: Database, token: Cookie) -> VoicePeer:
+    """Reserve a device lease, or return this session's existing generation."""
+    with voice.access(db, token, call_id, admission=True) as caller:
+        return voice.join(db, caller, voice.require_call(db, caller, call_id))
+
+
+@router.post("/calls/{call_id}/leave", status_code=204)
+def leave_call(call_id: UUID, generation: UUID, db: Database, token: Cookie) -> Response:
+    """Leave this generation only. An old retry cannot terminate a later participation."""
+    with voice.access(db, token, call_id) as caller:
+        voice.leave(db, caller, voice.require_call(db, caller, call_id, allow_ended=True), generation)
+    return Response(status_code=204)
+
+
+@router.post("/calls/{call_id}/decline", status_code=204)
+def decline_call(call_id: UUID, db: Database, token: Cookie) -> Response:
+    """Dismiss on this device until it joins or the call ends."""
+    with voice.access(db, token, call_id) as caller:
+        voice.decline(db, caller, voice.require_call(db, caller, call_id))
+    return Response(status_code=204)
+
+
+@router.get("/calls/{call_id}/participants")
+def participants(call_id: UUID, db: Database, token: Cookie) -> list[VoicePeer]:
+    """List current authorized participants and their signaling readiness."""
+    with voice.access(db, token, call_id) as caller:
+        return voice.roster(db, caller, voice.require_call(db, caller, call_id))

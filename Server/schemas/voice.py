@@ -1,0 +1,53 @@
+from datetime import datetime
+from typing import Literal
+from uuid import UUID
+
+from pydantic import BaseModel
+
+
+class VoicePeer(BaseModel):
+    account_id: UUID
+    username: str
+    device_id: str
+    generation: UUID
+    joined_at: datetime
+    connected: bool
+
+
+class CallView(BaseModel):
+    call_id: UUID
+    group_id: str
+    slot: int
+    created_at: datetime
+    status: Literal["active"] = "active"
+    participant_count: int
+    participant_limit: int
+    dismissed: bool
+    participation: VoicePeer | None
+
+
+class ActiveCalls(BaseModel):
+    calls: list[CallView]
+    call_limit: int
+
+
+class CallNotice(BaseModel):
+    type: Literal["voice.call.started", "voice.call.ended"]
+    call_id: UUID
+    group_id: str
+
+
+class PeerNotice(BaseModel):
+    type: Literal["voice.participant.joined",
+                  "voice.participant.reconnected", "voice.participant.ready"]
+    call_id: UUID
+    group_id: str
+    participant: VoicePeer
+
+
+class DepartureNotice(BaseModel):
+    type: Literal["voice.participant.left", "voice.participant.removed"]
+    call_id: UUID
+    group_id: str
+    device_id: str
+    generation: UUID

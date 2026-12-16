@@ -22,6 +22,15 @@ def test_swagger_and_openapi_contract() -> None:
     group = "/api/groups/{group_id}"
     archive = group + "/messages/{message_ref}"
     batch = group + "/epochs/{epoch}/messages"
+    call = "/api/calls/{call_id}"
+    voice = {
+        (group + "/calls", "post"): ("200", "CallView"),
+        (group + "/calls/active", "get"): ("200", "ActiveCalls"),
+        (call + "/join", "post"): ("200", "VoicePeer"),
+        (call + "/leave", "post"): ("204", None),
+        (call + "/decline", "post"): ("204", None),
+        (call + "/participants", "get"): ("200", None),
+    }
     attachment_base = group + "/attachments"
     attachment = attachment_base + "/{attachment_id}"
     attachment_part = attachment + "/parts/{number}"
@@ -110,7 +119,7 @@ def test_swagger_and_openapi_contract() -> None:
     paths = cast(dict[str, dict[str, Operation]], schema.json()["paths"])
     assert {(path, method) for path, item in paths.items() for method in item} == (
         set(expected) | set(invitations) | set(membership) | {(path, "post") for path in public}
-        | browser | set(history) | set(pairing) | set(people) | group_access | set(attachment_routes)
+        | browser | set(history) | set(pairing) | set(people) | group_access | set(attachment_routes) | set(voice)
     )
     for path, statuses in public.items():
         op = paths[path]["post"]
@@ -150,6 +159,14 @@ def test_swagger_and_openapi_contract() -> None:
         assert op["security"] == [{"APIKeyCookie": []}]
         assert statuses <= op["responses"].keys()
 
+    for (path, method), (success, model_name) in voice.items():
+        op = paths[path][method]
+        assert op["tags"] == ["Voice"]
+        assert op["security"] == [{"APIKeyCookie": []}]
+        assert {success, "401", "403", "404", "409", "422", "429", "503"} <= op["responses"].keys()
+        if model_name:
+            assert schema.json()["paths"][path][method]["responses"][success]["content"][
+                "application/json"]["schema"]["$ref"] == "#/components/schemas/" + model_name
     for (path, method), statuses in attachment_routes.items():
         op = paths[path][method]
         assert op["tags"] == ["Attachments"]

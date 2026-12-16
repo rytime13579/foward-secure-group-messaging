@@ -14,11 +14,12 @@ from sqlalchemy.orm import Session
 from SecurityPY import TrustedIdentity
 from SecurityPY.membership_wire import decode_commit, encode_commit
 from Server.main import app
-from Server.models import DeviceJoinRequest, GroupAccountMember, GroupEpoch, GroupInvitation, MembershipDelivery
+from Server.models import DeviceJoinRequest, GroupAccountMember, GroupEpoch, GroupInvitation, MembershipDelivery, VoiceParticipant
 from Server.schemas.group_access import DeviceJoinView, DeviceJoinWork
 from Server.schemas.group_roster import GroupRoster, GroupRosterAccount, GroupSenderIdentity
 from Server.schemas.invitation_response import InvitationResponse
 from Server.schemas.membership_delivery import MembershipInboxItem
+from Server.schemas.voice import CallView
 from Server.schemas.public_key_package import PublicKeyPackagePayload, encode_binary
 from Server.services.browser_auth import now
 
@@ -225,6 +226,11 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
             retry.commit, second_roster, [*second_roster, revoked.user_id], welcome=retry.welcome,
         ) | {"device_join_request_id": str(third_join.request_id)}).status_code == 403
 
+        call = CallView.model_validate_json(owner.post(GROUP + "/calls", headers=HEADERS).content)
+        join_call = f"/api/calls/{call.call_id}/join"
+        assert member.post(join_call, headers=HEADERS).status_code == 200
+        assert second.post(join_call, headers=HEADERS).status_code == 409
+        assert fourth.post(join_call, headers=HEADERS).status_code == 404
         removal = committer.remove_member(epoch_two, (1, 2))
         assert decode_commit(encode_commit(removal.commit)) == removal.commit
         removal_body = publication(
@@ -232,6 +238,9 @@ def test_device_join_race_revocation_and_account_removal(engine: Engine) -> None
         ) | {"removed_account_id": str(peer_account)}
         for _ in range(2):
             assert owner.put(GROUP + "/epochs/3", headers=HEADERS, json=removal_body).status_code == 200
+        with Session(engine) as db:
+            assert list(db.scalars(select(VoiceParticipant.device_id))) == [founder.user_id]
+        assert member.post(join_call, headers=HEADERS).status_code == 404
         assert owner.get(JOINS).json() == []
         assert fourth.post(JOINS, headers=HEADERS, json=public_package(join_packages[2].public_package)).status_code == 403
         sender_view = TypeAdapter(list[GroupSenderIdentity])

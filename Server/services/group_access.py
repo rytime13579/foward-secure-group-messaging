@@ -4,6 +4,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from ..models import BrowserDevice, ChatGroup, DeviceJoinRequest, GroupAccountMember, GroupInvitation
+from . import voice_cleanup
 from .delivery_retention import release_unacknowledged_joins
 
 
@@ -39,6 +40,7 @@ def remove_account(db: Session, group: ChatGroup, member: GroupAccountMember) ->
     release_unacknowledged_joins(db, group, account_id)
     expire_account_invitations(db, group_id, account_id)
     db.delete(member)
+    voice_cleanup.remove_account(db, group_id, account_id)
 
 
 def expire_account_invitations(db: Session, group_id: str, account_id: UUID) -> None:

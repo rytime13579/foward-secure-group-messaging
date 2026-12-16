@@ -17,7 +17,7 @@ from ..schemas.group_registration import GroupRegistration, GroupResponse
 from ..schemas.group_roster import GroupRoster, GroupRosterAccount, GroupRosterMember, GroupSenderIdentity
 from ..schemas.membership_delivery import MembershipPublication
 from ..schemas.rotation_turn import RotationTurn
-from . import browser_presence, epoch_rotation, group_access
+from . import browser_presence, epoch_rotation, group_access, voice_cleanup
 from .browser_auth import now
 from .delivery_retention import lock_revocation, revoked_members
 from .live_updates import account_topic, notify, notify_devices, notify_group
@@ -450,6 +450,8 @@ def publish(
             if removed_account is not None:
                 group_access.remove_account(db, group, removed_account)
                 notify(db, (account_topic(removed_account.account_id),))
+            elif previous_members.difference(members):
+                voice_cleanup.reconcile(db, group_id, now())
             if equal_member:
                 epoch_rotation.clear_turn(db, group_id, previous_epoch)
             notify_devices(db, *previous_members, *added)

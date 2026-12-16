@@ -196,3 +196,29 @@ class AttachmentSettings(BaseSettings):
 @lru_cache(maxsize=1)
 def get_attachment_settings() -> AttachmentSettings:
     return AttachmentSettings()
+
+
+class VoiceSettings(BaseSettings):
+    model_config: ClassVar[SettingsConfigDict] = SettingsConfigDict(
+        env_prefix="VOICE_", frozen=True, hide_input_in_errors=True,
+    )
+
+    max_participants: int = Field(default=20, ge=2, le=64)
+    max_calls_per_group: int = Field(default=1, ge=1, le=8)
+    max_devices_per_account: int = Field(default=1, ge=1, le=8)
+    reconnect_seconds: int = Field(default=45, ge=5, le=300)
+    cleanup_seconds: int = Field(default=10, ge=1, le=60)
+    history_seconds: int = Field(default=300, ge=60, le=86400)
+    actions_per_minute: int = Field(default=120, ge=1, le=1200)
+    credentials_per_minute: int = Field(default=6, ge=1, le=60)
+    signals_per_minute: int = Field(default=1200, ge=1, le=6000)
+    signal_bytes_per_minute: int = Field(default=4 * MIB, ge=65536, le=32 * MIB)
+    frame_bytes: int = Field(default=49152, ge=4096, le=65536)
+    sdp_bytes: int = Field(default=32768, ge=1024, le=49152)
+    candidate_bytes: int = Field(default=2048, ge=256, le=2048)
+    queue_size: int = Field(default=64, ge=1, le=256)
+
+
+@lru_cache(maxsize=1)
+def get_voice_settings() -> VoiceSettings:
+    return VoiceSettings()

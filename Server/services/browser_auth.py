@@ -22,6 +22,7 @@ from ..schemas.browser_identity import (
 )
 from ..schemas.history_pairing import PairingEnvelope
 from ..schemas.public_key_package import encode_binary
+from .voice_cleanup import revoke_participation
 from .delivery_retention import lock_revocation, release_revoked_device
 from .device_names import device_names, record_device_names
 from .group_access import cancel_device_joins, is_approved
@@ -394,8 +395,15 @@ def renew(session: BrowserSession) -> str:
 
 
 def discard_session(db: Session, token: str) -> None:
+    digest_value = digest_api_token(token)
+    session_id = db.scalar(select(BrowserSession.session_id).where(
+        BrowserSession.token_digest == digest_value,
+    ).with_for_update())
+    if session_id is None:
+        return
+    revoke_participation(db, session_id=session_id)
     session = db.execute(delete(BrowserSession).where(
-        BrowserSession.token_digest == digest_api_token(token),
+        BrowserSession.session_id == session_id,
     ).returning(BrowserSession.device_id, BrowserSession.account_id)).tuples().one_or_none()
     if session is not None:
         device_id, account_id = session
@@ -414,6 +422,7 @@ def revoke(db: Session, account_id: UUID, device_id: str) -> None:
         raise HTTPException(404, "Device unavailable")
     if device.revoked_at is None:
         device.revoked_at = now()
+        revoke_participation(db, device_id=device_id)
         cancel_device_joins(db, device_id)
         release_revoked_device(db, device_id)
         notify_revocation(db, device_id)

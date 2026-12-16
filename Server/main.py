@@ -1,18 +1,26 @@
+import asyncio
 from collections.abc import AsyncGenerator
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
 from .routes.router import router
 from .services.live_updates import LiveUpdates
+from .services.voice_cleanup import maintain
 
 
 @asynccontextmanager
 async def lifespan(_application: FastAPI) -> AsyncGenerator[dict[str, LiveUpdates], None]:
     live_updates = LiveUpdates()
+    # Keep the docs-only entry point usable without database settings.
+    cleanup = asyncio.create_task(maintain()) if os.getenv("SERVER_DATABASE_URL") and os.getenv("SERVER_BROWSER_ORIGIN") else None
     try:
         yield {"live_updates": live_updates}
     finally:
+        if cleanup is not None:
+            _ = cleanup.cancel()
+            _ = await asyncio.gather(cleanup, return_exceptions=True)
         await live_updates.close()
 
 
@@ -29,6 +37,7 @@ app = FastAPI(
         {"name": "Invitations", "description": "Approve and claim signed packages for group membership."},
         {"name": "Groups", "description": "Group registration and founder-published epoch rosters."},
         {"name": "Messages", "description": "Ciphertext storage and membership-scoped transcripts."},
+        {"name": "Voice", "description": "Group voice call leases and temporary ICE credentials for approved browsers."},
         {"name": "Attachments", "description": "Resumable encrypted uploads and authorized ciphertext downloads."},
     ],
 )
