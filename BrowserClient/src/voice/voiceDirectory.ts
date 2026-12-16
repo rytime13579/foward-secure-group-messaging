@@ -19,8 +19,20 @@ export class VoiceRoom {
   lastRead = 0;
   failures = 0;
   request: AbortController | undefined;
+  selection: string | undefined;
 
   constructor(public group: VoiceGroup) {}
+
+  get target() {
+    return this.targetFor(this.calls);
+  }
+
+  targetFor(calls: CallView[]) {
+    return calls.find((call) => call.call_id === this.selection)
+      ?? calls.find((call) => call.participation)
+      ?? calls.find((call) => call.participant_count < call.participant_limit)
+      ?? calls[0];
+  }
 
   forget(id: string) {
     this.calls = this.calls.filter((call) => call.call_id !== id);
@@ -43,6 +55,7 @@ interface DirectoryEvents {
   lost(groupId: string): void;
   failure(room: VoiceRoom, error: unknown): void;
   membership(group: VoiceGroup): void;
+  verified(room: VoiceRoom, roster: VoiceRoster): void;
 }
 
 // At most three groups read concurrently. A refresh requested while a read is
@@ -56,6 +69,9 @@ export class VoiceDirectory {
   private running = 0;
   private nextAllowed = 0;
   private cursor = 0;
+  private readMinute = -1;
+  private reads = 0;
+  private actionLimit = defaultLimits.actions_per_minute;
 
   constructor(private readonly api: VoiceApi, private readonly self: VoiceAccount,
     private readonly events: DirectoryEvents) {}
@@ -142,7 +158,7 @@ export class VoiceDirectory {
   private schedule() {
     window.clearTimeout(this.timer);
     if (!this.online || this.running >= 3) return;
-    let next = Infinity;
+    let next = this.limited ? this.nextAllowed : Infinity;
     for (const room of this.rooms.values()) if (!room.request) next = Math.min(next, room.due);
     if (!Number.isFinite(next)) return;
     const delay = Math.max(0, next - Date.now(), this.nextAllowed - Date.now());
@@ -151,10 +167,26 @@ export class VoiceDirectory {
 
   private flush() {
     if (!this.online) return;
+    if (this.nextAllowed && !this.limited) {
+      this.nextAllowed = 0;
+      this.events.changed();
+    }
+    const minute = Math.floor(Date.now() / 60_000);
+    if (minute > this.readMinute) {
+      this.readMinute = minute;
+      this.reads = 0;
+    }
     const priority = (id: string) => id === this.participating ? 0 : id === this.selected ? 1 : 2;
     for (const room of [...this.rooms.values()].sort((a, b) => priority(a.group.id) - priority(b.group.id))) {
       if (this.running >= 3 || this.limited) break;
       if (room.request || room.due > Date.now()) continue;
+      // Reserve part of the account's minute for binds, credentials and
+      // interactive actions. Background discovery must not starve a call.
+      const share = priority(room.group.id) === 2 ? 0.5 : 0.8;
+      if (this.reads >= Math.max(1, Math.floor(share * this.actionLimit))) {
+        room.due = (minute + 1) * 60_000 + Math.random() * 500;
+        continue;
+      }
       room.due = Infinity;
       room.lastRead = Date.now();
       this.running++;
@@ -172,32 +204,49 @@ export class VoiceDirectory {
     const { group, revision } = room;
     const stale = () => signal.aborted || room.revision !== revision;
     try {
+      this.reads++;
       const active = await this.api.active(group.id, signal);
       if (stale()) return;
+      this.actionLimit = active.limits.actions_per_minute;
       const visible = this.selected === group.id || this.participating === group.id;
       let roster = room.roster;
       if (visible || active.calls.length) {
         const current = await this.api.roster(group.id, signal);
         if (stale()) return;
         roster = verifyRoster(group, this.self, current, room.roster);
+        this.events.verified(room, roster);
       }
       const participants = new Map<string, VoicePeer[]>();
+      const remaining: CallView[] = [];
+      const target = room.targetFor(active.calls);
       for (const call of active.calls) {
         if (call.participation && !matches(call.participation, this.self)) throw new TrustFailure();
-        if (!visible || (this.selected !== group.id && !call.participation)) continue;
-        const peers = await this.api.participants(call.call_id, signal);
-        if (stale()) return;
-        participants.set(call.call_id, verifiedParticipants(peers, roster));
+        if (visible && (call.participation || (this.selected === group.id && call === target))) {
+          try {
+            this.reads++;
+            const peers = await this.api.participants(call.call_id, signal);
+            if (stale()) return;
+            participants.set(call.call_id, verifiedParticipants(peers, roster));
+          } catch (error) {
+            if (stale()) return;
+            // A different slot may end between active and participants. Do
+            // not tear down a healthy session in the same group as a result.
+            if (!(error instanceof BrowserAuthError && [404, 409].includes(error.status))) throw error;
+            this.refresh(room, false, 250);
+            continue;
+          }
+        }
+        remaining.push(call);
       }
-      room.calls = active.calls;
+      room.calls = remaining;
       room.participants = participants;
       room.limit = active.call_limit;
       room.limits = active.limits;
       room.roster = roster;
       room.ready = true;
-      room.failures = 0;
       for (const id of room.quiet) if (!room.calls.some((call) => call.call_id === id)) room.quiet.delete(id);
       this.events.refreshed(room);
+      room.failures = 0;
     } catch (error) {
       if (stale()) return;
       const status = error instanceof BrowserAuthError ? error.status : 0;

@@ -51,11 +51,12 @@ export class BrowserAuthError extends Error {
   }
 }
 
-export async function request<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal): Promise<T> {
+export async function request<T>(path: string, method = "GET", body?: unknown, signal?: AbortSignal, keepalive = false): Promise<T> {
   const response = await fetch(path, {
     method,
     credentials: "same-origin",
     cache: "no-store",
+    keepalive,
     ...(method === "GET" ? {} : { headers: { "X-Chat-CSRF": "1", "Content-Type": "application/json" } }),
     ...(body === undefined ? {} : { body: JSON.stringify(body) }),
     ...(signal === undefined ? {} : { signal }),
@@ -76,12 +77,12 @@ export async function loadDeviceSecurity(username: string, deviceId: string) {
   return createChatSecurity({ userId: deviceId, displayName: username, signingPrivateKey: seed });
 }
 
-export function getSession(): Promise<BrowserSession> {
-  return request("/api/browser/session");
+export function getSession(signal?: AbortSignal): Promise<BrowserSession> {
+  return request("/api/browser/session", "GET", undefined, signal);
 }
 
-export function listDevices(): Promise<BrowserDevice[]> {
-  return request("/api/browser/devices");
+export function listDevices(signal?: AbortSignal): Promise<BrowserDevice[]> {
+  return request("/api/browser/devices", "GET", undefined, signal);
 }
 
 export function labelDevice(deviceId: string, label: string): Promise<BrowserDevice> {

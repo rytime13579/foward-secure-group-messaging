@@ -8,7 +8,7 @@ import { VoiceRingtone } from "./voiceRingtone";
 import { VoiceSession } from "./voiceSession";
 import { bytes, SignalBudget, voiceEvent } from "./voiceSignaling";
 import type { SignalSigner } from "./voiceSignaling";
-import { TrustFailure, VoiceFailure } from "./voiceTypes";
+import { matches, TrustFailure, VoiceFailure } from "./voiceTypes";
 import type { CallView, VoiceAccount, VoiceGroup, VoicePeer } from "./voiceTypes";
 
 export class VoiceCallService implements LiveVoice {
@@ -18,11 +18,13 @@ export class VoiceCallService implements LiveVoice {
   private version = 0;
   private disposed = false;
   private readonly ring = new VoiceRingtone((blocked) => { this.soundBlocked = blocked; this.notify(); });
-  private write: ((body: string) => boolean) | undefined;
+  private write: ((body: string, queueLimit: number) => boolean) | undefined;
   private resetSocket: (() => void) | undefined;
-  private leaving = false;
-  private reserving = false;
-  private leaveTimer: number | undefined;
+  // Normally a single generation. An in-flight rebind can rotate it while
+  // we're leaving, in which case both precise generations must be released.
+  private readonly releases = new Map<string, number | undefined>();
+  private entering: VoiceSession | undefined;
+  private cancelledBind: { callId: string; generation: string; timer: number } | undefined;
   private lastHint = 0;
   readonly directory: VoiceDirectory;
   session: VoiceSession | undefined;
@@ -37,6 +39,13 @@ export class VoiceCallService implements LiveVoice {
       refreshed: (room) => this.reconcile(room),
       lost: (id) => { if (this.session?.groupId === id) this.finish(true); },
       membership: (group) => this.membership(group),
+      verified: (room, roster) => {
+        const session = this.session;
+        if (session?.groupId !== room.group.id) return;
+        for (const [id, peer] of session.peers) {
+          if (!roster.has(id)) session.drop(id, peer.remote.generation);
+        }
+      },
       failure: (room, error) => this.failedRead(room, error),
     });
   }
@@ -64,6 +73,17 @@ export class VoiceCallService implements LiveVoice {
     this.directory.update(groups, selected);
   }
 
+  setOwner(owner: boolean) {
+    this.owner = owner;
+    try {
+      this.relayOnly = localStorage.getItem("voice-relay:" + this.self.device_id) === "true";
+    } catch {
+      // If the saved privacy preference cannot be read, require the relay.
+      this.relayOnly = true;
+    }
+    this.notify();
+  }
+
   get incoming() {
     const result: { room: VoiceRoom; call: CallView }[] = [];
     if (!this.owner || !this.directory.online) return result;
@@ -81,11 +101,18 @@ export class VoiceCallService implements LiveVoice {
   }
 
   canEnter(room: VoiceRoom, call?: CallView) {
-    return Boolean(this.owner && this.directory.online && !this.directory.limited && room.ready && !this.leaving && !this.reserving
+    return Boolean(this.owner && this.directory.online && !this.directory.limited && room.ready
+      && !this.releases.size && !this.cancelledBind && !this.entering
       && !this.session && (!call || call.participation || call.participant_count < call.participant_limit));
   }
 
-  connected(write: (body: string) => boolean, reset: () => void) {
+  selectCall(room: VoiceRoom, id: string) {
+    room.selection = id;
+    this.directory.refresh(room, true);
+    this.notify();
+  }
+
+  connected(write: (body: string, queueLimit: number) => boolean, reset: () => void) {
     if (this.disposed) return;
     this.write = write;
     this.resetSocket = reset;
@@ -95,6 +122,7 @@ export class VoiceCallService implements LiveVoice {
   disconnected() {
     if (!this.write) return;
     this.write = this.resetSocket = undefined;
+    this.clearCancelledBind();
     this.directory.disconnect();
     if (this.session?.participation) this.session.interrupt();
     else if (this.session) this.finish(true);
@@ -156,10 +184,15 @@ export class VoiceCallService implements LiveVoice {
     }
     if ("signal" in event) { session?.receive(event, bytes(body)); return; }
     if (event.type === "voice.bound") {
-      if (session && event.call_id === session.callId) session.acknowledge(event.participant);
+      if (this.cancelledBind?.callId === event.call_id && matches(this.self, event.participant)) {
+        if (event.participant.generation !== this.cancelledBind.generation) this.release(event.call_id, event.participant);
+        this.clearCancelledBind();
+        this.notify();
+      } else if (session && event.call_id === session.callId) session.acknowledge(event.participant);
       return;
     }
     if (event.type === "voice.error") {
+      this.clearCancelledBind();
       if (event.code === "rate_limited") {
         const error = new BrowserAuthError(429, "");
         this.directory.pause(error);
@@ -201,20 +234,23 @@ export class VoiceCallService implements LiveVoice {
       this.budget, room.limits, this.relayOnly, {
         changed: () => { if (this.session === session) this.notify(); },
         fail: (error) => { if (this.session === session) this.fail(error); },
-        write: (body) => this.session === session && Boolean(this.write?.(body)),
+        write: (body) => this.session === session && Boolean(this.write?.(body, room.limits.queue_size)),
         refresh: () => { if (this.session === session) this.directory.refresh(room, true); },
         reconnect: () => { if (this.session === session) this.resetSocket?.(); },
         retryAfter: (error) => this.directory.pause(error),
       });
-    this.session = session;
+    // A native permission prompt cannot be aborted. Keep the action locked
+    // until its promise settles and any late stream has been stopped.
+    this.session = this.entering = session;
     this.directory.participating = room.group.id;
     if (call) room.quiet.add(call.call_id);
     this.changed();
+    let requested = false;
     try {
       await session.capture();
       await this.directory.authorize(room, session.signal);
       session.signal.throwIfAborted();
-      this.reserving = true;
+      requested = true;
       const result = call ?? await this.api.start(room.group.id, slot);
       const peer = call ? await this.api.join(call.call_id) : result.participation;
       if (!peer) throw new VoiceFailure("No voice participation was reserved.");
@@ -227,15 +263,34 @@ export class VoiceCallService implements LiveVoice {
       room.participants.set(result.call_id,
         [...(room.participants.get(result.call_id) ?? []).filter((p) => p.device_id !== this.self.device_id), peer]);
       room.revision++;
+      room.selection = result.call_id;
       session.admit(result.call_id, peer);
       this.changed();
       return true;
     } catch (error) {
       if (this.session === session) this.fail(error);
+      if (requested && !session.participation && !this.disposed
+          && (!(error instanceof BrowserAuthError) || error.status >= 500)) {
+        // The POST may have committed just before the response was lost.
+        // Never take over a connected device or a different slot.
+        await this.releaseReservation(room.group.id, call?.call_id, slot);
+      }
       return false;
     } finally {
-      this.reserving = false;
+      if (this.entering === session) this.entering = undefined;
       this.notify();
+    }
+  }
+
+  private async releaseReservation(groupId: string, callId: string | undefined, slot: number) {
+    try {
+      const active = await this.api.active(groupId, AbortSignal.timeout(5000));
+      const target = active.calls.find((c) => callId ? c.call_id === callId : c.slot === slot);
+      const peer = target?.participation;
+      if (target && peer && !peer.connected && matches(this.self, peer)) this.release(target.call_id, peer);
+    } catch (error) {
+      // A still-unreachable unbound lease will expire at the server's grace deadline.
+      if (!this.disposed) this.report(error);
     }
   }
 
@@ -267,9 +322,11 @@ export class VoiceCallService implements LiveVoice {
   }
 
   private release(id: string, peer: VoicePeer, attempt = 0) {
-    this.leaving = true;
+    if (!attempt && this.releases.has(peer.generation)) return;
+    this.releases.set(peer.generation, undefined);
     const done = () => {
-      this.leaving = false;
+      this.releases.delete(peer.generation);
+      if (this.disposed) return;
       this.sync(false);
       this.notify();
     };
@@ -277,17 +334,32 @@ export class VoiceCallService implements LiveVoice {
       if (this.disposed) return;
       if (error instanceof BrowserAuthError && error.status === 401) { this.expire(); return; }
       const limited = error instanceof BrowserAuthError && error.status === 429;
+      if (limited) this.directory.pause(error);
       if (attempt < 3 && (limited || !(error instanceof BrowserAuthError) || error.status >= 500)) {
         const delay = limited ? retryDelay(error) : 500 * 2 ** attempt + Math.random() * 200;
-        this.leaveTimer = window.setTimeout(() => this.release(id, peer, attempt + 1), delay);
-      } else done();
+        this.releases.set(peer.generation, window.setTimeout(() => this.release(id, peer, attempt + 1), delay));
+      } else {
+        // A socket whose leave never made it to the server must not renew
+        // an abandoned generation through its ordinary presence heartbeat.
+        if (limited || !(error instanceof BrowserAuthError) || error.status >= 500) this.resetSocket?.();
+        done();
+      }
     });
+  }
+
+  private clearCancelledBind() {
+    window.clearTimeout(this.cancelledBind?.timer);
+    this.cancelledBind = undefined;
   }
 
   private finish(leave: boolean) {
     const session = this.session;
     if (!session) return;
     const { callId, participation } = session;
+    if (leave && !this.disposed && session.awaitingBind && callId && participation) {
+      const timer = window.setTimeout(() => this.resetSocket?.(), 6500);
+      this.cancelledBind = { callId, generation: participation.generation, timer };
+    }
     this.session = undefined;
     this.directory.participating = undefined;
     session.close();
@@ -305,7 +377,13 @@ export class VoiceCallService implements LiveVoice {
   enableSounds() { this.ring.enable(); this.session?.enableAudio(); }
   clearError() { this.error = ""; this.notify(); }
   privacy(relay: boolean) {
-    if (!this.session) this.relayOnly = relay;
+    if (this.session || !this.owner) return;
+    this.relayOnly = relay;
+    try {
+      localStorage.setItem("voice-relay:" + this.self.device_id, String(relay));
+    } catch {
+      this.error = "This privacy setting could only be applied to the current tab.";
+    }
     this.notify();
   }
 
@@ -316,8 +394,10 @@ export class VoiceCallService implements LiveVoice {
   }
 
   dispose() {
+    if (this.disposed) return;
     this.disposed = true;
-    window.clearTimeout(this.leaveTimer);
+    this.clearCancelledBind();
+    for (const timer of this.releases.values()) window.clearTimeout(timer);
     this.directory.disconnect();
     this.finish(true);
     this.ring.stop();

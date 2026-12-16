@@ -92,7 +92,9 @@ export class VoicePeerConnection {
     if (this.closed) return;
     if (this.signaling.relayOnly && config.iceTransportPolicy !== "relay") throw new Error("Missing relay policy");
     this.pc.setConfiguration(config);
-    this.restart();
+    // Renewal must not keep resetting an exhausted recovery budget. A
+    // scheduled retry already uses the updated configuration.
+    if (!this.failed && this.restartTimer === undefined) this.enqueue(() => this.offer(true));
   }
 
   restart() {
@@ -100,11 +102,14 @@ export class VoicePeerConnection {
     this.attempts = 0;
     this.failed = false;
     this.enqueue(() => this.offer(true));
+    this.recoverIn(12_000);
+    this.changed();
   }
 
   private check() {
     if (this.closed) return;
-    if (this.pc.connectionState === "connected" && this.playback && this.playback.status !== "failed") {
+    const playback = this.playback?.status;
+    if (this.pc.connectionState === "connected" && (playback === "connected" || playback === "blocked")) {
       this.connectedOnce = true;
       this.failed = false;
       window.clearTimeout(this.restartTimer);
@@ -114,8 +119,9 @@ export class VoicePeerConnection {
       window.clearTimeout(this.stableTimer);
       this.stableTimer = undefined;
       if (this.pc.connectionState === "failed" || this.pc.iceConnectionState === "failed"
-          || this.playback?.status === "failed") this.recoverIn(1000);
+          || playback === "failed") this.recoverIn(1000);
       else if (this.pc.connectionState === "disconnected") this.recoverIn(3500);
+      else this.recoverIn(12_000);
     }
     this.changed();
   }

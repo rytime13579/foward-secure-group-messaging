@@ -33,7 +33,7 @@ export function iceConfiguration(data: unknown, relayOnly: boolean): IceConfigur
   const iceServers: RTCIceServer[] = [];
   const renewAt = Date.parse(data.renew_at);
   const expiresAt = Date.parse(data.expires_at);
-  if (expiresAt <= Date.now() || renewAt >= expiresAt) throw invalid();
+  if (renewAt <= Date.now() || renewAt >= expiresAt) throw invalid();
   for (const entry of data.ice_servers) {
     if (!record(entry) || !Array.isArray(entry.urls) || !entry.urls.length || entry.urls.length > 3
         || !entry.urls.every((url: unknown) => typeof url === "string")) throw invalid();
@@ -51,8 +51,9 @@ export function iceConfiguration(data: unknown, relayOnly: boolean): IceConfigur
 
 export function retryDelay(error: BrowserAuthError) {
   const value = error.retryAfter;
-  if (value && /^\d+$/.test(value)) return Math.max(1, Number(value)) * 1000;
-  if (value && Number.isFinite(Date.parse(value))) return Math.max(1000, Date.parse(value) - Date.now());
+  const delay = (ms: number) => Math.min(2_147_483_647, Math.max(1000, ms));
+  if (value && /^\d+$/.test(value)) return delay(Number(value) * 1000);
+  if (value && Number.isFinite(Date.parse(value))) return delay(Date.parse(value) - Date.now());
   return 60_000 - Date.now() % 60_000 + 1000;
 }
 
@@ -115,7 +116,10 @@ export class VoiceApi {
   }
 
   leave(id: string, generation: string) {
-    return this.fetch<void>(call(id) + "/leave?generation=" + encodeURIComponent(generation), "POST");
+    // A real page close may outlive the document. Navigating inside the
+    // workspace never takes this path.
+    return request<void>(call(id) + "/leave?generation=" + encodeURIComponent(generation),
+      "POST", undefined, AbortSignal.timeout(8000), true);
   }
 
   decline(id: string) {

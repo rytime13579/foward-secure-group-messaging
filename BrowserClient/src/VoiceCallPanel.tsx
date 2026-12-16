@@ -25,8 +25,7 @@ export function VoiceCallButton({ voice, groupId }: GroupProps) {
   const { directory, session } = useVoiceView(voice);
   const room = directory.rooms.get(groupId);
   const current = session?.groupId === groupId ? session : undefined;
-  const target = room?.calls.find((call) => call.participation || call.participant_count < call.participant_limit)
-    ?? room?.calls[0];
+  const target = room?.target;
   const label = current ? (current.phase === "active" ? "In call" : "Connecting...") : target ? "Join call" : "Call";
   const title = !voice.owner ? "Voice is available in another tab" : !room ? "Group device approval is required"
     : !directory.online ? "Connecting to voice" : session && !current ? "Leave your current call first" : label;
@@ -58,11 +57,10 @@ function Controls({ voice, session }: { voice: VoiceCallService; session: VoiceS
 
 export function VoiceCallPanel({ voice, groupId }: GroupProps) {
   const { directory, session, self } = useVoiceView(voice);
-  const [selected, select] = useState("");
   const room = directory.rooms.get(groupId);
   if (!room?.calls.length) return null;
   const local = session?.groupId === groupId ? session : undefined;
-  const call = room.calls.find((item) => item.call_id === (local?.callId ?? selected)) ?? room.calls[0]!;
+  const call = room.calls.find((item) => item.call_id === local?.callId) ?? room.target!;
   const joined = local?.callId === call.call_id ? local : undefined;
   const peers = room.participants.get(call.call_id) ?? [];
   const connected = joined?.phase === "active" ? 1 + peers.filter((p) => joined.status(p.device_id) === "connected").length : 0;
@@ -73,7 +71,7 @@ export function VoiceCallPanel({ voice, groupId }: GroupProps) {
       {room.limit > 1 && !local && (room.calls.length > 1 || free) && (
         <div className="voice-slots">
           {room.calls.map((item) => <button type="button" key={item.call_id} aria-pressed={call.slot === item.slot}
-            onClick={() => select(item.call_id)}>Call {item.slot} · {item.participant_count}</button>)}
+            onClick={() => voice.selectCall(room, item.call_id)}>Call {item.slot} · {item.participant_count}</button>)}
           {free && <button type="button" disabled={!voice.canEnter(room)}
             onClick={() => void voice.enter(room, undefined, free)}>Start another call</button>}
         </div>
@@ -138,10 +136,10 @@ export function VoiceSettings({ voice }: { voice: VoiceCallService }) {
   return (
     <section className="people-panel voice-settings" aria-label="Voice calls">
       <h2>Voice calls</h2>
-      <label><input type="checkbox" checked={relayOnly} disabled={Boolean(session)}
+      <label><input type="checkbox" checked={relayOnly} disabled={Boolean(session) || !voice.owner}
         onChange={(event) => voice.privacy(event.target.checked)} />Relay only</label>
       <p>Route audio through TURN to keep your IP address private from other callers. Set this before joining.
-        A working relay is required.</p>
+        This browser remembers your choice. A working relay is required.</p>
       {!voice.owner && <p>Another tab owns voice calls on this device. Close it to use voice here.</p>}
     </section>
   );

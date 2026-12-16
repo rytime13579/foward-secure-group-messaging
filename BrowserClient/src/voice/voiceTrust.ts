@@ -1,6 +1,6 @@
 import type { GroupRoster } from "../chat/groupChat";
 import { base64 } from "../chat/membershipCodec";
-import { matches, TrustFailure, uuid } from "./voiceTypes";
+import { matches, record, TrustFailure, uuid } from "./voiceTypes";
 import type { VoiceAccount, VoiceGroup, VoiceIdentity, VoicePeer } from "./voiceTypes";
 
 export type VoiceRoster = ReadonlyMap<string, VoiceIdentity>;
@@ -10,18 +10,27 @@ export type VoiceRoster = ReadonlyMap<string, VoiceIdentity>;
 // immediately, but cannot grant access to a new leaf.
 export function verifyRoster(group: VoiceGroup, self: VoiceAccount, roster: GroupRoster,
   previous?: VoiceRoster): VoiceRoster {
+  if (!record(roster) || !Number.isSafeInteger(roster.epoch) || roster.epoch < group.epoch
+      || !Array.isArray(roster.members) || (roster.accounts !== undefined && !Array.isArray(roster.accounts))) {
+    throw new TrustFailure();
+  }
   const trusted = new Map<string, VoiceIdentity>();
-  const accounts = new Map(roster.accounts?.map((entry) => [entry.account_id, entry.username]));
+  const accounts = new Map<string, string>();
+  for (const account of roster.accounts ?? []) {
+    if (!record(account) || !uuid(account.account_id) || typeof account.username !== "string" || !account.username
+        || accounts.has(account.account_id)) throw new TrustFailure();
+    accounts.set(account.account_id, account.username);
+  }
   const seen = new Set<string>();
-  if (!Number.isSafeInteger(roster.epoch) || roster.epoch < group.epoch) throw new TrustFailure();
   for (const member of roster.members) {
+    if (!record(member) || typeof member.device_id !== "string" || !member.device_id) throw new TrustFailure();
     const { device_id, account_id, username, signing_public_key_b64 } = member;
     if (seen.has(device_id)) throw new TrustFailure();
     seen.add(device_id);
     const key = group.signingKeys.get(device_id);
     if (!key || !signing_public_key_b64) continue;
     const old = previous?.get(device_id);
-    if (!uuid(account_id) || !username || signing_public_key_b64 !== base64(key)
+    if (!uuid(account_id) || typeof username !== "string" || !username || signing_public_key_b64 !== base64(key)
         || (group.policy === "equal-member" && accounts.get(account_id) !== username)
         || (old && (old.account_id !== account_id || base64(old.signingPublicKey) !== signing_public_key_b64))) {
       throw new TrustFailure();

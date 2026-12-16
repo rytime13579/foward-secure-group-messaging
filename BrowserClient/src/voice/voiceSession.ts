@@ -153,9 +153,13 @@ export class VoiceSession {
       if (!remote.connected || id === local.device_id || !identity || this.peers.has(id)) continue;
       if (remote.generation === local.generation) throw new TrustFailure();
       if (!this.replay.has(id)) this.replay.set(id, { generation: remote.generation, last: 0 });
-      const peer = new VoicePeerConnection(remote, identity, this.account.device_id, this.signaling,
-        this.credentials.config, this.audio, this.events.changed);
-      this.peers.set(id, peer);
+      try {
+        const peer = new VoicePeerConnection(remote, identity, this.account.device_id, this.signaling,
+          this.credentials.config, this.audio, this.events.changed);
+        this.peers.set(id, peer);
+      } catch {
+        throw new VoiceFailure("This browser could not set up a secure audio connection.");
+      }
     }
     for (let item = this.pending.shift(); item; item = this.pending.shift()) {
       this.deliver(item.frame, item.size);
@@ -173,7 +177,7 @@ export class VoiceSession {
 
   receive(frame: SignedSignal, size: number) {
     const ctx = frame.signal.context;
-    if (this.signal.aborted || (!this.bound && !this.binding) || ctx.call_id !== this.callId
+    if (this.signal.aborted || size > this.limits.frame_bytes || (!this.bound && !this.binding) || ctx.call_id !== this.callId
         || ctx.group_id !== this.groupId || ctx.recipient_device_id !== this.account.device_id
         || ctx.recipient_account_id !== this.account.account_id
         || (this.bound && ctx.recipient_generation !== this.participation?.generation)) return;

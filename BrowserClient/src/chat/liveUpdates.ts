@@ -6,7 +6,7 @@ const idleTimeout = 40_000;
 const protocol = "voice.v1";
 
 export interface LiveVoice {
-  connected(write: (message: string) => boolean, reset: () => void): void;
+  connected(write: (message: string, queueLimit: number) => boolean, reset: () => void): void;
   disconnected(): void;
   message(body: string): void;
   sync(heartbeat: boolean): void;
@@ -39,7 +39,7 @@ export function connectLiveUpdates(
   async function checkApproval() {
     if (!voice || Date.now() < retryVoiceAt) return false;
     try {
-      const devices = await listDevices();
+      const devices = await listDevices(AbortSignal.timeout(5000));
       return devices.some((d) => d.device_id === deviceId && d.group_approved && !d.revoked);
     } catch (error) {
       if (error instanceof BrowserAuthError && error.status === 401) throw error;
@@ -51,7 +51,7 @@ export function connectLiveUpdates(
     if (stopped || checking || socket || !navigator.onLine) return;
     checking = true;
     try {
-      if (!initial && (await getSession()).device_id !== deviceId) {
+      if (!initial && (await getSession(AbortSignal.timeout(5000))).device_id !== deviceId) {
         if (!stopped) sessionEnded();
         return;
       }
@@ -85,34 +85,47 @@ export function connectLiveUpdates(
     const connection = optIn ? new WebSocket(url, protocol) : new WebSocket(url);
     socket = connection;
     let ready = false;
+    let closing = false;
     let sent = 0;
+    function interrupt() {
+      if (closing || stopped || socket !== connection) return;
+      closing = true;
+      // A closing handshake can take several seconds. Suspend media now.
+      if (ready) voice?.disconnected();
+      connection.close();
+    }
     function waitForServer() {
       window.clearTimeout(idleTimer);
-      idleTimer = window.setTimeout(() => connection.close(), idleTimeout);
+      idleTimer = window.setTimeout(interrupt, idleTimeout);
     }
-    function write(message: string) {
-      if (stopped || socket !== connection || !ready || connection.readyState !== WebSocket.OPEN) return false;
-      if (!connection.bufferedAmount) sent = 0;
-      if (++sent > 64 || connection.bufferedAmount + new TextEncoder().encode(message).length > 512 * 1024) {
-        connection.close();
+    function write(message: string, queueLimit: number) {
+      if (stopped || closing || socket !== connection || !ready || connection.readyState !== WebSocket.OPEN) return false;
+      if (!connection.bufferedAmount) {
+        sent = 0;
+        window.clearTimeout(drainTimer);
+        drainTimer = undefined;
+      }
+      if (++sent > Math.min(queueLimit, 64) || connection.bufferedAmount + new TextEncoder().encode(message).length > 512 * 1024) {
+        interrupt();
         return false;
       }
       connection.send(message);
       drainTimer ??= window.setTimeout(() => {
         drainTimer = undefined;
-        if (connection.bufferedAmount) connection.close();
+        if (connection.bufferedAmount) interrupt();
       }, 10_000);
       return true;
     }
     waitForServer();
     connection.onmessage = ({ data }: MessageEvent<unknown>) => {
+      if (closing || connection.readyState !== WebSocket.OPEN) return;
       waitForServer();
       if (data === "sync") {
         delay = initialDelay;
         if (optIn && connection.protocol === protocol && !ready) {
           ready = true;
           failures = 0;
-          voice?.connected(write, () => connection.close());
+          voice?.connected(write, interrupt);
         } else if (ready) voice?.sync(false);
         else if (!optIn) void upgrade(connection);
         sync();
@@ -127,7 +140,7 @@ export function connectLiveUpdates(
       window.clearTimeout(drainTimer);
       drainTimer = undefined;
       socket = undefined;
-      if (ready) voice?.disconnected();
+      if (ready && !closing) voice?.disconnected();
       // Voice admission can be unavailable or over quota. Keep ordinary chat
       // and presence working and try the upgrade again on a later heartbeat.
       if (optIn && !ready && ++failures >= 3) {

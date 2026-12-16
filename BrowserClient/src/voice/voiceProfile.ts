@@ -92,6 +92,8 @@ export function audioDescription(sdp: string, offer: boolean, limits: VoiceLimit
     } else if (line.startsWith("a=candidate:")) {
       if (!media || embedded.length >= 64) return;
       embedded.push(line.slice(2));
+    } else if (/^a=(ice-ufrag|ice-pwd|setup)$/.test(line)) {
+      return;
     } else if (/^a=(ice-ufrag|ice-pwd|setup):/.test(line)) {
       const name = line.slice(2, line.indexOf(":"));
       const value = line.slice(line.indexOf(":") + 1);

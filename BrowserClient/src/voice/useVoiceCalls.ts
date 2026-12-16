@@ -9,7 +9,7 @@ interface Connection {
   owner: boolean;
 }
 
-export function useVoiceCalls(chat: GroupChat | undefined, session: BrowserSession, sessionEnded: () => void,
+export function useVoiceCalls(chat: Pick<GroupChat, "signVoiceSignal"> | undefined, session: BrowserSession, sessionEnded: () => void,
   groups: ChatView["groups"], selected: string | undefined) {
   const { device_id, account_id, username } = session;
   const [connection, setConnection] = useState<Connection>();
@@ -21,7 +21,7 @@ export function useVoiceCalls(chat: GroupChat | undefined, session: BrowserSessi
     const service = new VoiceCallService({ device_id, account_id, username }, (signal) => chat.signVoiceSignal(signal),
       sessionEnded);
     const release = electVoiceOwner(device_id, (owner) => {
-      service.owner = owner;
+      service.setOwner(owner);
       setConnection({ owner, service });
     });
     const close = () => { service.dispose(); release(); };

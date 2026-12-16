@@ -47,7 +47,12 @@ export class RemoteAudio {
       this.blocked = false;
       changed();
     };
-    this.element.onwaiting = this.element.onpause = () => {
+    this.element.onpause = () => {
+      this.blocked = true;
+      this.playing = false;
+      changed();
+    };
+    this.element.onwaiting = () => {
       this.playing = false;
       changed();
     };
@@ -124,6 +129,7 @@ export class VoiceAudio {
   }
 
   suspend(value: boolean) {
+    if (value === this.suspended) return;
     this.suspended = value;
     this.update();
   }
