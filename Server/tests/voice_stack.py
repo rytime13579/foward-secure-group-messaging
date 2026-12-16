@@ -22,12 +22,12 @@ from Server.services.turn import TurnSettings
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def _port_range() -> int:
+def _port_range(count: int) -> int:
     for _ in range(40):
         start = 20000 + randbelow(24000)
         with ExitStack() as stack:
             try:
-                for port in range(start, start + 12):
+                for port in range(start, start + count):
                     for protocol in (SOCK_DGRAM, SOCK_STREAM):
                         listener = stack.enter_context(socket(AF_INET, protocol))
                         listener.bind(("127.0.0.1", port))
@@ -95,11 +95,11 @@ class VoiceStack:
 
 
 @contextmanager
-def isolated_stack(*, tls: bool = False) -> Generator[VoiceStack, None, None]:
+def isolated_stack(*, tls: bool = False, allocations: int = 8) -> Generator[VoiceStack, None, None]:
     with TemporaryDirectory(prefix="group-chat-voice-") as private:
         env_file = Path(private) / "empty.env"
         env_file.touch()
-        port = _port_range()
+        port = _port_range(allocations + 4)
         name = "group-chat-voice-" + uuid4().hex
         env = {k: v for k, v in os.environ.items() if not k.startswith(
             ("TURN_", "VOICE_", "MEDIA_", "BROWSER_", "SERVER_", "COMPOSE_")
@@ -107,10 +107,10 @@ def isolated_stack(*, tls: bool = False) -> Generator[VoiceStack, None, None]:
         env.update(
             POSTGRES_PASSWORD=token_hex(32), CHAT_APP_PASSWORD=token_hex(32), COMPOSE_PROJECT_NAME=name,
             COMPOSE_PROFILES="voice", COMPOSE_DISABLE_ENV_FILE="1", TURN_SHARED_SECRET=token_hex(32),
-            TURN_PORT=str(port), TURN_TLS_PORT=str(port + 1), TURN_MIN_PORT=str(port + 2), TURN_MAX_PORT=str(port + 9),
-            TURN_TLS_ENABLED="true" if tls else "false", TURN_USER_QUOTA="3", TURN_TOTAL_QUOTA="8",
-            SERVER_PUBLIC_SIGNUP_ENABLED="true", SERVER_BROWSER_ORIGIN=f"https://localhost:{port + 10}",
-            BROWSER_HTTPS_PORT=str(port + 10), BROWSER_BIND_ADDRESS="127.0.0.1", TURN_BIND_ADDRESS="127.0.0.1",
+            TURN_PORT=str(port), TURN_TLS_PORT=str(port + 1), TURN_MIN_PORT=str(port + 2), TURN_MAX_PORT=str(port + allocations + 1),
+            TURN_TLS_ENABLED="true" if tls else "false", TURN_USER_QUOTA="3", TURN_TOTAL_QUOTA=str(allocations),
+            SERVER_PUBLIC_SIGNUP_ENABLED="true", SERVER_BROWSER_ORIGIN=f"https://localhost:{port + allocations + 2}",
+            BROWSER_HTTPS_PORT=str(port + allocations + 2), BROWSER_BIND_ADDRESS="127.0.0.1", TURN_BIND_ADDRESS="127.0.0.1",
         )
         if tls:
             tls_dir = Path(private) / "tls"

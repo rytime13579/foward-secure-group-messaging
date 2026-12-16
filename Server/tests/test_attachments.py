@@ -1,15 +1,13 @@
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
-from io import BytesIO
 from threading import Barrier
-from typing import cast, final
+from typing import cast
 from uuid import UUID, uuid4
 
 import pytest
-from botocore.response import StreamingBody
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine, delete, event, select, update
 from sqlalchemy.exc import IntegrityError, OperationalError
@@ -32,8 +30,9 @@ from Server.services import attachments
 from Server.services.attachment_layout import AttachmentLayout
 from Server.services.browser_auth import COOKIE
 from Server.services.delivery_retention import prune
-from Server.services.media_storage import MediaStorage, MediaStorageConnectionError, MediaStorageObjectMissing, ObjectMetadata, ObjectStream
+from Server.services.media_storage import MediaStorage
 
+from .garage_double import GarageDouble
 from .test_browser_auth import HEADERS, ORIGIN
 from .test_message_archive import packet
 from .test_registration_and_invitation_migration import migrated as migrated, migration_engine as migration_engine
@@ -44,75 +43,6 @@ OTHER = "/api/groups/other/attachments"
 BINARY = {**HEADERS, "Content-Type": "application/octet-stream"}
 DATA = b"c" * 64
 CHUNK = 5 * MIB
-
-
-@final
-@dataclass
-class GarageDouble:
-    pending: dict[str, tuple[str, str, dict[int, bytes]]] = field(default_factory=dict)
-    objects: dict[str, tuple[str, bytes]] = field(default_factory=dict)
-    streams: list[BytesIO] = field(default_factory=list)
-    fail_create: bool = False
-    fail_part: bool = False
-    fail_delete: bool = False
-    fail_db_commit: bool = False
-    completed: int = 0
-
-    def multipart_ids(self, key: str) -> list[str]:
-        return [upload_id for upload_id, (stored, _, _) in self.pending.items() if key == stored]
-
-    def initiate_multipart(self, key: str, attachment_id: str) -> str:
-        upload_id = str(uuid4())
-        self.pending[upload_id] = (key, attachment_id, {})
-        if self.fail_create:
-            self.fail_create = False
-            raise MediaStorageConnectionError("Synthetic lost initiation response")
-        return upload_id
-
-    def upload_part(self, key: str, upload_id: str, number: int, data: bytes) -> str:
-        stored, _, parts = self.pending[upload_id]
-        assert stored == key
-        parts[number] = data
-        if self.fail_part:
-            self.fail_part = False
-            raise MediaStorageConnectionError("Synthetic lost part response")
-        return sha256(data).hexdigest()
-
-    def complete_multipart(self, key: str, upload_id: str, parts: Sequence[tuple[int, str]]) -> None:
-        stored, marker, uploaded = self.pending.pop(upload_id)
-        assert stored == key and key not in self.objects
-        assert list(parts) == [(number, sha256(part).hexdigest()) for number, part in sorted(uploaded.items())]
-        self.objects[key] = (marker, b"".join(uploaded[number] for number, _ in parts))
-        self.completed += 1
-
-    def abort_multipart(self, key: str, upload_id: str) -> None:
-        if upload_id in self.pending:
-            assert self.pending[upload_id][0] == key
-            del self.pending[upload_id]
-
-    def metadata(self, key: str) -> ObjectMetadata:
-        if key not in self.objects:
-            raise MediaStorageObjectMissing("Synthetic missing object")
-        marker, data = self.objects[key]
-        return ObjectMetadata(len(data), {"attachment-id": marker})
-
-    def open_download(self, key: str, byte_range: tuple[int, int] | None = None) -> ObjectStream:
-        if key not in self.objects:
-            raise MediaStorageObjectMissing("Synthetic missing object")
-        _, data = self.objects[key]
-        content_range = None
-        if byte_range is not None:
-            start, end = byte_range
-            content_range = f"bytes {start}-{end}/{len(data)}"
-            data = data[start:end + 1]
-        raw = BytesIO(data)
-        self.streams.append(raw)
-        return ObjectStream(StreamingBody(raw, len(data)), len(data), content_range)
-
-    def delete(self, key: str) -> None:
-        if self.fail_delete:
-            raise MediaStorageConnectionError("Synthetic deletion failure")
-        del self.objects[key]
 
 
 @dataclass(frozen=True)

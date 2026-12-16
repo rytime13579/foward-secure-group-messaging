@@ -4,10 +4,11 @@ import { build } from "vite";
 
 export const testOrigin = "http://localhost";
 
-export async function browserBundle(entry: string, root = new URL("../", import.meta.url)): Promise<string> {
+export async function browserBundle(entry: string, root = new URL("../", import.meta.url),
+  mode: "production" | "development" = "production"): Promise<string> {
   const result = await build({
     root: fileURLToPath(root), configFile: false, logLevel: "error",
-    define: { "process.env.NODE_ENV": JSON.stringify("production") },
+    define: { "process.env.NODE_ENV": JSON.stringify(mode) },
     build: { target: "es2022", write: false, lib: { entry, formats: ["es"] } },
   });
   const bundle = Array.isArray(result) ? result[0] : result;

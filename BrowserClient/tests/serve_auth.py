@@ -121,6 +121,7 @@ def main(playwright_args: Sequence[str] = (), *, live_media: bool = False) -> in
     for variable in MEDIA_STORAGE_VARIABLES.values():
         _ = env.pop(variable, None)
     _ = env.pop("BROWSER_CLIENT_TEST_MEDIA", None)
+    _ = env.pop("BROWSER_CLIENT_TEST_MICROPHONE", None)
     if live_media:
         from Server.tests.media_server_integration import development_media_environment
 
