@@ -210,6 +210,7 @@ class VoiceSettings(BaseSettings):
     cleanup_seconds: int = Field(default=10, ge=1, le=60)
     history_seconds: int = Field(default=300, ge=60, le=86400)
     actions_per_minute: int = Field(default=120, ge=1, le=1200)
+    starts_per_minute: int = Field(default=6, ge=1, le=60)
     credentials_per_minute: int = Field(default=6, ge=1, le=60)
     signals_per_minute: int = Field(default=1200, ge=1, le=6000)
     signal_bytes_per_minute: int = Field(default=4 * MIB, ge=65536, le=32 * MIB)
@@ -218,6 +219,7 @@ class VoiceSettings(BaseSettings):
     candidate_bytes: int = Field(default=2048, ge=256, le=2048)
     queue_size: int = Field(default=64, ge=1, le=256)
     sockets_per_worker: int = Field(default=512, ge=1, le=4096)
+    sockets_per_device: int = Field(default=4, ge=1, le=16)
 
 
 @lru_cache(maxsize=1)

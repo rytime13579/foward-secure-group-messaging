@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from time import monotonic, sleep
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -20,7 +21,7 @@ from Server.services.groups import store_epoch
 from .test_browser_auth import HEADERS, ORIGIN, browser_settings as browser_settings
 from .test_group_registration_and_epoch_roster import race
 from .test_user_directory_and_key_packages import engine as engine
-from .voice_support import GROUP, Room, limits, room as room
+from .voice_support import GROUP, Room, freeze_minute, limits, room as room
 
 OTHER = "/api/groups/other/calls"
 
@@ -122,6 +123,7 @@ def test_signout_ends_last_participation_and_rotation_preserves_it(room: Room, e
 
 
 def test_budgets_and_configurable_group_slots(room: Room, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ = freeze_minute(monkeypatch)
     limits(monkeypatch, max_calls_per_group=2, actions_per_minute=3)
     c, a, b = room.client, room.alice, room.bob
     first = a.start(c)
@@ -130,6 +132,21 @@ def test_budgets_and_configurable_group_slots(room: Room, monkeypatch: pytest.Mo
     assert c.post(GROUP + "?slot=3", headers=a.headers).status_code == 409
     response = c.post(GROUP, headers=a.headers)
     assert response.status_code == 429 and int(response.headers["Retry-After"]) > 0
+
+
+def test_call_start_budget_across_groups_and_devices(room: Room, monkeypatch: pytest.MonkeyPatch) -> None:
+    from Server.services import browser_auth
+
+    at = freeze_minute(monkeypatch)
+    limits(monkeypatch, starts_per_minute=1)
+    c, b = room.client, room.bob
+    call = b.start(c)
+    assert call.participation is not None
+    assert b.leave(c, call, call.participation).status_code == 204
+    assert c.post(OTHER, headers=room.sibling.headers).status_code == 429
+    assert room.sibling.active(c, OTHER) == []
+    monkeypatch.setattr(browser_auth, "now", lambda: at + timedelta(seconds=60))
+    assert room.sibling.start(c, OTHER).participant_count == 1
 
 
 @pytest.mark.parametrize("engine", ["sqlite", "postgres"], indirect=True)
@@ -185,6 +202,26 @@ def test_simultaneous_sibling_admissions_across_groups(room: Room) -> None:
     assert sorted(r.status_code for r in results) == [200, 409]
     assert sum(device.active(c, group)[0].participant_count
                for device, group in ((room.alice, GROUP), (room.outsider, OTHER))) == 3
+
+
+def test_maintenance_expires_abandoned_call_without_client_traffic(
+    room: Room, engine: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    call = room.alice.start(room.client)
+    with Session(engine) as db, db.begin():
+        lease = db.get_one(VoiceParticipant, room.alice.device_id)
+        lease.last_activity_at = datetime.now(UTC) - timedelta(seconds=10)
+        lease.expires_at = lease.last_activity_at + timedelta(seconds=5)
+    limits(monkeypatch, cleanup_seconds=1)
+    with TestClient(app, base_url=ORIGIN):
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            with Session(engine) as db:
+                if db.get_one(VoiceCall, call.call_id).ended_at is not None:
+                    assert db.scalar(select(VoiceParticipant)) is None
+                    return
+            sleep(0.1)
+    pytest.fail("Abandoned voice lease survived background cleanup")
 
 
 def test_maintenance_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:

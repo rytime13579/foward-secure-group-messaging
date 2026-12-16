@@ -81,6 +81,7 @@ class VoiceRequestWindow(Base):
     account_id: Mapped[UUID] = mapped_column(ForeignKey("browser_accounts.account_id", ondelete="CASCADE"), primary_key=True)
     minute: Mapped[int] = mapped_column(BigInteger, index=True)
     actions: Mapped[int] = mapped_column(server_default="0")
+    starts: Mapped[int] = mapped_column(server_default="0")
     credentials: Mapped[int] = mapped_column(server_default="0")
     signals: Mapped[int] = mapped_column(server_default="0")
     signal_bytes: Mapped[int] = mapped_column(BigInteger, server_default="0")

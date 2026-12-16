@@ -40,7 +40,7 @@ def bind(db: Session, token: str | None, socket_id: UUID, request: Bind) -> Boun
         call = voice.require_call(db, caller, request.call_id)
         participant = voice.own_participant(db, caller, call)
         socket = db.get(BrowserLiveConnection, socket_id)
-        if (participant is None or participant.generation != request.generation or socket is None
+        if (participant is None or participant.generation != request.generation or socket is None or not socket.voice_enabled
                 or socket.session_id != caller.session_id or socket.device_id != caller.device_id
                 or voice_access.utc(socket.expires_at) <= caller.at or token is None
                 or socket.token_digest != digest_api_token(token)):

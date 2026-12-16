@@ -4,6 +4,7 @@ from collections.abc import Generator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Literal
 from uuid import UUID, uuid4
 
 from fastapi import HTTPException
@@ -32,7 +33,7 @@ class Caller:
 
 @contextmanager
 def access(db: Session, token: str | None, target: str | UUID, *,
-           admission: bool = False, credentials: bool = False) -> Generator[Caller, None, None]:
+           admission: Literal["start", "join"] | None = None, credentials: bool = False) -> Generator[Caller, None, None]:
     """Lock order: revocation, session, account budget, then sorted groups.
 
     The budget row prevents two devices racing in different groups from
@@ -44,7 +45,7 @@ def access(db: Session, token: str | None, target: str | UUID, *,
         lock_revocation(db)
         session = browser_auth.require_session(db, token, lock=True)
         assert session.device_id is not None
-        voice_access.charge(db, session.account_id, browser_auth.now(), credentials=credentials)
+        voice_access.charge(db, session.account_id, browser_auth.now(), starting=admission == "start", credentials=credentials)
         try:
             group_id = target if isinstance(target, str) else db.scalar(
                 select(VoiceCall.group_id).where(VoiceCall.call_id == target)

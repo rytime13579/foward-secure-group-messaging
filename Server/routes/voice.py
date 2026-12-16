@@ -24,7 +24,7 @@ router = APIRouter(
 @router.post("/groups/{group_id}/calls")
 def start_call(group_id: GroupId, db: Database, token: Cookie, slot: Annotated[int, Query(ge=1, le=8)] = 1) -> CallView:
     """Start and join. A retry by the same participating creator returns the active call."""
-    with voice.access(db, token, group_id, admission=True) as caller:
+    with voice.access(db, token, group_id, admission="start") as caller:
         return voice.start(db, caller, slot)
 
 
@@ -38,7 +38,7 @@ def active_calls(group_id: GroupId, db: Database, token: Cookie) -> ActiveCalls:
 @router.post("/calls/{call_id}/join")
 def join_call(call_id: UUID, db: Database, token: Cookie) -> VoicePeer:
     """Reserve a device lease, or return this session's existing generation."""
-    with voice.access(db, token, call_id, admission=True) as caller:
+    with voice.access(db, token, call_id, admission="join") as caller:
         return voice.join(db, caller, voice.require_call(db, caller, call_id))
 
 

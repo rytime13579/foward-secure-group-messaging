@@ -80,6 +80,7 @@ class BrowserLiveConnection(Base):
     __tablename__: str = "browser_live_connections"
 
     connection_id: Mapped[UUID] = mapped_column(primary_key=True)
+    voice_enabled: Mapped[bool] = mapped_column(server_default=false())
     device_id: Mapped[str] = mapped_column(Text, ForeignKey("browser_devices.device_id"), index=True)
     session_id: Mapped[UUID] = mapped_column(ForeignKey("browser_sessions.session_id", ondelete="CASCADE"), index=True)
     token_digest: Mapped[bytes] = mapped_column(LargeBinary)

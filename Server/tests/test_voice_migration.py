@@ -7,7 +7,8 @@ from sqlalchemy import Engine, delete, insert, select, update
 from sqlalchemy.exc import IntegrityError
 
 from Server.models import (
-    BrowserAccount, BrowserDevice, BrowserSession, ChatGroup, EpochMember, Friendship, GroupAccountMember, GroupEpoch,
+    BrowserAccount, BrowserDevice, BrowserLiveConnection, BrowserSession, ChatGroup, EpochMember, Friendship,
+    GroupAccountMember, GroupEpoch,
     MediaAttachment, Message, MessageAttachment, User, VoiceCall, VoiceDismissal, VoiceParticipant,
 )
 from .test_registration_and_invitation_migration import MEDIA, config, migration_engine as migration_engine
@@ -29,6 +30,10 @@ def test_main_schema_upgrade_protects_existing_data_and_voice_constraints(migrat
                                                      group_approved=True, signing_public_key=b"k" * 32))
         _ = conn.execute(insert(BrowserSession).values(session_id=session, account_id=first, device_id="browser",
                                                       token_digest=b"d" * 32, expires_at=at + timedelta(hours=1)))
+        _ = conn.execute(insert(BrowserLiveConnection).values(
+            connection_id=uuid4(), session_id=session, device_id="browser", token_digest=b"d" * 32,
+            connected_at=at, expires_at=at + timedelta(seconds=30),
+        ))
         _ = conn.execute(insert(Friendship).values(account_low=first, account_high=second))
         _ = conn.execute(insert(ChatGroup).values(group_id="old", group_name="Old", policy="equal-member",
                                                  founder_user_id="browser"))
@@ -49,6 +54,7 @@ def test_main_schema_upgrade_protects_existing_data_and_voice_constraints(migrat
         assert conn.scalar(select(BrowserAccount.username).where(BrowserAccount.account_id == first)) == "one"
         assert conn.scalar(select(BrowserDevice.is_root)) is True
         assert conn.scalar(select(BrowserSession.session_id)) == session
+        assert conn.scalar(select(BrowserLiveConnection.voice_enabled)) is False
         assert conn.scalar(select(Friendship.account_high)) == second
         assert conn.scalar(select(GroupAccountMember.account_id)) == first
         assert conn.scalar(select(EpochMember.user_id)) == "browser"

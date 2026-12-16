@@ -24,7 +24,7 @@ def notify_call(db: Session, call: VoiceCall, *, ended: bool = False) -> None:
     _ = db.execute(
         members(call.group_id)
         .join(BrowserLiveConnection, BrowserLiveConnection.device_id == BrowserDevice.device_id)
-        .where(BrowserLiveConnection.expires_at > datetime.now(UTC))
+        .where(BrowserLiveConnection.voice_enabled, BrowserLiveConnection.expires_at > datetime.now(UTC))
         .with_only_columns(func.pg_notify(CHANNEL, target + ":0/1:" + notice.model_dump_json()))
     )
 

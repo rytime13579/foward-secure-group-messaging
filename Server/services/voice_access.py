@@ -63,6 +63,7 @@ def participants(group_id: str | None, at: datetime) -> Select[tuple[VoicePartic
 
 def connected(group_id: str, at: datetime) -> Select[tuple[VoiceParticipant]]:
     return participants(group_id, at).join(BrowserLiveConnection, and_(
+        BrowserLiveConnection.voice_enabled,
         BrowserLiveConnection.connection_id == VoiceParticipant.socket_id,
         BrowserLiveConnection.session_id == BrowserSession.session_id,
         BrowserLiveConnection.device_id == VoiceParticipant.device_id,
@@ -71,16 +72,19 @@ def connected(group_id: str, at: datetime) -> Select[tuple[VoiceParticipant]]:
     ))
 
 
-def charge(db: Session, account_id: UUID, at: datetime, *, credentials: bool = False, signal_bytes: int = 0) -> None:
+def charge(db: Session, account_id: UUID, at: datetime, *, starting: bool = False,
+           credentials: bool = False, signal_bytes: int = 0) -> None:
     """Atomic across workers. This row also serializes admissions for the same account."""
     settings = get_voice_settings()
     minute, elapsed = divmod(int(at.timestamp()), 60)
     w = VoiceRequestWindow
-    costs = {"actions": int(not signal_bytes), "credentials": int(credentials),
+    costs = {"actions": int(not signal_bytes), "starts": int(starting), "credentials": int(credentials),
              "signals": int(bool(signal_bytes)), "signal_bytes": signal_bytes}
-    limits = {"actions": settings.actions_per_minute, "credentials": settings.credentials_per_minute,
+    limits = {"actions": settings.actions_per_minute, "starts": settings.starts_per_minute,
+              "credentials": settings.credentials_per_minute,
               "signals": settings.signals_per_minute, "signal_bytes": settings.signal_bytes_per_minute}
-    columns = {"actions": w.actions, "credentials": w.credentials, "signals": w.signals, "signal_bytes": w.signal_bytes}
+    columns = {"actions": w.actions, "starts": w.starts, "credentials": w.credentials,
+               "signals": w.signals, "signal_bytes": w.signal_bytes}
     updated = {name: case((w.minute < minute, costs[name]), else_=column + costs[name])
                for name, column in columns.items()}
     stmt = insert(w).values(account_id=account_id, minute=minute, **costs)

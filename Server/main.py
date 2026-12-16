@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from .core.config import get_voice_settings
 from .routes.router import router
 from .services.live_updates import LiveUpdates
 from .services.voice_maintenance import maintain
@@ -14,7 +15,11 @@ from .services.voice_maintenance import maintain
 async def lifespan(_application: FastAPI) -> AsyncGenerator[dict[str, LiveUpdates], None]:
     live_updates = LiveUpdates()
     # Keep the docs-only entry point usable without database settings.
-    cleanup = asyncio.create_task(maintain()) if os.getenv("SERVER_DATABASE_URL") and os.getenv("SERVER_BROWSER_ORIGIN") else None
+    cleanup: asyncio.Task[None] | None = None
+    if os.getenv("SERVER_DATABASE_URL") and os.getenv("SERVER_BROWSER_ORIGIN"):
+        # Reject invalid limits during startup instead of losing the cleanup task later.
+        _ = get_voice_settings()
+        cleanup = asyncio.create_task(maintain())
     try:
         yield {"live_updates": live_updates}
     finally:

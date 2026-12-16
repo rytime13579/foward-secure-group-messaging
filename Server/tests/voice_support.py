@@ -18,6 +18,7 @@ from Server.main import app
 from Server.models import BrowserAccount, BrowserDevice, BrowserSession, ChatGroup, GroupAccountMember, User
 from Server.models.api_credential import digest_api_token
 from Server.schemas.voice import ActiveCalls, CallView, VoicePeer
+from Server.services import browser_auth
 from Server.services.browser_auth import COOKIE
 from Server.services.groups import store_epoch
 
@@ -123,3 +124,10 @@ def limits(monkeypatch: pytest.MonkeyPatch, **values: int) -> None:
     for name, value in values.items():
         monkeypatch.setenv(f"VOICE_{name.upper()}", str(value))
     get_voice_settings.cache_clear()
+
+
+def freeze_minute(monkeypatch: pytest.MonkeyPatch) -> datetime:
+    """Run budget assertions in the same UTC minute even at a window boundary."""
+    at = browser_auth.now()
+    monkeypatch.setattr(browser_auth, "now", lambda: at)
+    return at

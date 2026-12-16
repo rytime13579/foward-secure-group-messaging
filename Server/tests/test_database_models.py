@@ -24,7 +24,7 @@ COLUMNS = {
                            "last_activity_at": "TIMESTAMP WITH TIME ZONE", "expires_at": "TIMESTAMP WITH TIME ZONE"},
     "voice_dismissals": {"call_id": "UUID", "device_id": "TEXT"},
     "voice_request_windows": {"account_id": "UUID", "minute": "BIGINT", "actions": "INTEGER",
-                              "credentials": "INTEGER", "signals": "INTEGER", "signal_bytes": "BIGINT"},
+                              "starts": "INTEGER", "credentials": "INTEGER", "signals": "INTEGER", "signal_bytes": "BIGINT"},
     "media_attachments": {
         "attachment_id": "UUID", "reservation_id": "UUID", "group_id": "TEXT", "account_id": "UUID",
         "device_id": "TEXT", "storage_key": "TEXT", "plaintext_bytes": "BIGINT", "ciphertext_bytes": "BIGINT",
@@ -62,6 +62,7 @@ COLUMNS = {
                                "browser_name": "TEXT", "os_name": "TEXT", "history_recipient_key": "BYTEA",
                                "history_sender_key": "BYTEA", "history_ciphertext": "BYTEA"},
     "browser_live_connections": {"connection_id": "UUID", "device_id": "TEXT", "session_id": "UUID",
+                                 "voice_enabled": "BOOLEAN",
                                  "token_digest": "BYTEA", "connected_at": "TIMESTAMP WITH TIME ZONE",
                                  "expires_at": "TIMESTAMP WITH TIME ZONE"},
     "epoch_rotation_turns": {"group_id": "TEXT", "epoch": "BIGINT", "device_id": "TEXT",

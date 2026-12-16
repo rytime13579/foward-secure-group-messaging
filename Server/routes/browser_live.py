@@ -6,7 +6,7 @@ from time import monotonic
 from typing import cast
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from fastapi import APIRouter, HTTPException, WebSocket, WebSocketDisconnect
 from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
@@ -14,7 +14,7 @@ from ..core.config import get_settings, get_voice_settings
 from ..core import dependencies
 from ..models import BrowserDevice, BrowserSession
 from ..schemas.voice_signal import parse_frame
-from ..services import browser_auth, browser_presence, voice_signaling
+from ..services import browser_auth, browser_presence, voice_access, voice_signaling
 from ..services.delivery_retention import lock_revocation
 from ..services.group_access import is_approved
 from ..services.live_updates import LiveUpdates, Subscription, VoiceInbox, account_topic, device_topic
@@ -53,12 +53,17 @@ def identity(token: str | None, renewal: UUID | None = None, voice: bool = False
 def open_connection(token: str | None, expected: LiveIdentity, connection_id: UUID, voice: bool = False) -> bool:
     with dependencies.get_session_factory().begin() as db:
         lock_revocation(db)
-        session = browser_auth.find_session(db, token)
-        if voice and not is_approved(db.get(BrowserDevice, expected.device_id)):
+        session = browser_auth.find_session(db, token, lock=voice)
+        if session is None or session_identity(session) != expected:
             return False
-        return session is not None and session_identity(session) == expected and browser_presence.connect(
-            db, session, connection_id, browser_auth.now(),
-        )
+        if voice:
+            if not is_approved(db.get(BrowserDevice, expected.device_id)):
+                return False
+            try:
+                voice_access.charge(db, session.account_id, browser_auth.now())
+            except HTTPException:
+                return False
+        return browser_presence.connect(db, session, connection_id, browser_auth.now(), voice=voice)
 
 
 def close_connection(device_id: str, connection_id: UUID, voice: bool = False) -> None:

@@ -32,7 +32,7 @@ from Server.services.live_updates import VoiceInbox
 
 from .test_browser_auth import ORIGIN, browser_settings as browser_settings
 from .test_user_directory_and_key_packages import engine as engine
-from .voice_support import Device, Room, limits, room as room
+from .voice_support import Device, Room, freeze_minute, limits, room as room
 
 LIVE = "/api/browser/live"
 SDP = (
@@ -260,7 +260,33 @@ def pair(live: Room) -> Generator[tuple[CallView, VoicePeer, VoicePeer, WebSocke
 
 
 @pytest.mark.parametrize("engine", ["postgres"], indirect=True)
+def test_voice_subscription_limits_leave_sync_available(
+    live: Room, engine: Engine, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _ = freeze_minute(monkeypatch)
+    limits(monkeypatch, sockets_per_worker=1, sockets_per_device=1, actions_per_minute=2)
+    c, a, b = live.client, live.alice, live.bob
+    with TestClient(app, base_url=ORIGIN) as other, connect(c, a):
+        with pytest.raises(WebSocketDisconnect) as full, connect(c, b):
+            pytest.fail("Exceeded worker capacity")
+        assert full.value.code == 1013
+        with pytest.raises(WebSocketDisconnect) as duplicate, connect(other, a):
+            pytest.fail("Exceeded cross-worker device capacity")
+        assert duplicate.value.code == 1008
+        with connect(other, b), c.websocket_connect(LIVE, headers=a.headers) as legacy:
+            assert legacy.receive_text() == "sync"
+            with Session(engine) as db:
+                assert sorted(db.scalars(select(BrowserLiveConnection.voice_enabled))) == [False, True, True]
+    with pytest.raises(WebSocketDisconnect) as excessive, connect(c, a):
+        pytest.fail("Exceeded subscription attempt budget")
+    assert excessive.value.code == 1008
+    with c.websocket_connect(LIVE, headers=a.headers) as legacy:
+        assert legacy.receive_text() == "sync"
+
+
+@pytest.mark.parametrize("engine", ["postgres"], indirect=True)
 def test_scope_authentication_replay_and_signal_budget(live: Room, monkeypatch: pytest.MonkeyPatch) -> None:
+    _ = freeze_minute(monkeypatch)
     a, b = live.alice, live.bob
     with pair(live) as (call, owner, peer, alice, bob):
         offer = message(call, owner, peer, 1)

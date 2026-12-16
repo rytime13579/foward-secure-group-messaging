@@ -15,7 +15,7 @@ from Server.services import group_access, turn
 
 from .test_browser_auth import HEADERS, browser_settings as browser_settings
 from .test_user_directory_and_key_packages import engine as engine
-from .voice_support import Room, limits, room as room
+from .voice_support import Room, freeze_minute, limits, room as room
 
 ACTION = "turn-credentials"
 
@@ -33,6 +33,7 @@ def secret(monkeypatch: pytest.MonkeyPatch) -> str:
 @pytest.mark.parametrize("engine", ["sqlite", "postgres"], indirect=True)
 def test_temporary_credentials_and_limits(room: Room, secret: str, monkeypatch: pytest.MonkeyPatch,
                                           caplog: pytest.LogCaptureFixture) -> None:
+    at = freeze_minute(monkeypatch)
     limits(monkeypatch, credentials_per_minute=2)
     c, a = room.client, room.alice
     call = a.start(c)
@@ -49,7 +50,7 @@ def test_temporary_credentials_and_limits(room: Room, secret: str, monkeypatch: 
     assert relay.username and relay.credential
     expires, subject = relay.username.split(":")
     assert expires == str(int(issued.expires_at.timestamp()))
-    assert 890 < (issued.expires_at - datetime.now(UTC)).total_seconds() <= 900
+    assert int(issued.expires_at.timestamp()) == int(at.timestamp()) + 900
     assert issued.expires_at - issued.renew_at == timedelta(minutes=5)
     assert len(subject) == 32 and str(a.account_id) not in subject
     expected = base64.b64encode(hmac.new(secret.encode(), relay.username.encode(), hashlib.sha1).digest()).decode()

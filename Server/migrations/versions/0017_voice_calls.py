@@ -10,6 +10,8 @@ depends_on = None
 
 
 def upgrade() -> None:
+    op.add_column("browser_live_connections", sa.Column("voice_enabled", sa.Boolean(), server_default=sa.false(),
+                                                        nullable=False))
     _ = op.create_table(
         "voice_calls",
         sa.Column("call_id", sa.Uuid(), primary_key=True),
@@ -68,6 +70,7 @@ def upgrade() -> None:
                   primary_key=True),
         sa.Column("minute", sa.BigInteger(), nullable=False),
         sa.Column("actions", sa.Integer(), server_default="0", nullable=False),
+        sa.Column("starts", sa.Integer(), server_default="0", nullable=False),
         sa.Column("credentials", sa.Integer(), server_default="0", nullable=False),
         sa.Column("signals", sa.Integer(), server_default="0", nullable=False),
         sa.Column("signal_bytes", sa.BigInteger(), server_default="0", nullable=False),
@@ -102,3 +105,4 @@ def downgrade() -> None:
     op.drop_table("voice_dismissals")
     op.drop_table("voice_participants")
     op.drop_table("voice_calls")
+    op.drop_column("browser_live_connections", "voice_enabled")
