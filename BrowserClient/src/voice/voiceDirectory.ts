@@ -18,6 +18,7 @@ export class VoiceRoom {
   due = Infinity;
   lastRead = 0;
   failures = 0;
+  notice = "";
   request: AbortController | undefined;
   selection: string | undefined;
 
@@ -247,6 +248,7 @@ export class VoiceDirectory {
       for (const id of room.quiet) if (!room.calls.some((call) => call.call_id === id)) room.quiet.delete(id);
       this.events.refreshed(room);
       room.failures = 0;
+      room.notice = "";
     } catch (error) {
       if (stale()) return;
       const status = error instanceof BrowserAuthError ? error.status : 0;
@@ -255,8 +257,11 @@ export class VoiceDirectory {
         room.clear();
         this.events.lost(group.id);
       } else {
-        if (status === 404 || status === 409) room.ready = false;
-        if (++room.failures <= 5) this.refresh(room, false, Math.min(15_000, 500 * 2 ** room.failures) + Math.random() * 300);
+        room.failures++;
+        // Do not ring indefinitely for an old snapshot if HTTP verification
+        // fails while the shared live socket is still delivering heartbeats.
+        if (status === 404 || status === 409 || room.failures >= 2) room.ready = false;
+        if (room.failures <= 5) this.refresh(room, false, Math.min(15_000, 500 * 2 ** room.failures) + Math.random() * 300);
       }
       this.events.failure(room, error);
     }
@@ -264,7 +269,7 @@ export class VoiceDirectory {
   }
 
   async authorize(room: VoiceRoom, signal: AbortSignal) {
-    if (!this.online || !room.ready || !this.rooms.has(room.group.id) || this.limited) {
+    if (!this.online || !room.ready || this.rooms.get(room.group.id) !== room || this.limited) {
       throw new VoiceFailure("Voice is reconnecting. Please try again shortly.");
     }
     const current = await this.api.roster(room.group.id, signal);

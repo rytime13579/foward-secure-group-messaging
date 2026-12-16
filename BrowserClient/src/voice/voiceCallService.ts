@@ -102,6 +102,7 @@ export class VoiceCallService implements LiveVoice {
 
   canEnter(room: VoiceRoom, call?: CallView) {
     return Boolean(this.owner && this.directory.online && !this.directory.limited && room.ready
+      && this.directory.rooms.get(room.group.id) === room
       && !this.releases.size && !this.cancelledBind && !this.entering
       && !this.session && (!call || call.participation || call.participant_count < call.participant_limit));
   }
@@ -171,7 +172,7 @@ export class VoiceCallService implements LiveVoice {
         this.resetSocket?.();
       }
     }
-    if (room.group.id === this.directory.selected && !room.ready) this.error = voiceMessage(error);
+    if (!room.ready) room.notice = voiceMessage(error);
   }
 
   message(body: string) {
@@ -229,6 +230,7 @@ export class VoiceCallService implements LiveVoice {
 
   async enter(room: VoiceRoom, call?: CallView, slot = 1) {
     if (!this.canEnter(room, call) || (call && !room.calls.includes(call))) return false;
+    if (!call && (slot < 1 || slot > room.limit || room.calls.some((item) => item.slot === slot))) return false;
     this.error = "";
     const session: VoiceSession = new VoiceSession(room.group.id, call?.call_id, this.self, this.api, this.sign,
       this.budget, room.limits, this.relayOnly, {
@@ -375,7 +377,12 @@ export class VoiceCallService implements LiveVoice {
   leave() { this.finish(true); }
   mute() { this.session?.audio.mute(); }
   enableSounds() { this.ring.enable(); this.session?.enableAudio(); }
-  clearError() { this.error = ""; this.notify(); }
+  clearError() {
+    this.error = "";
+    const room = this.directory.selected && this.directory.rooms.get(this.directory.selected);
+    if (room) room.notice = "";
+    this.notify();
+  }
   privacy(relay: boolean) {
     if (this.session || !this.owner) return;
     this.relayOnly = relay;

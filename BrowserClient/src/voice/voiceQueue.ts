@@ -8,7 +8,7 @@ export class VoiceQueue<T> {
 
   push(value: T, size: number) {
     this.expire();
-    if (size < 0 || this.entries.length >= this.count || size + this.bytes > this.capacity) return false;
+    if (!Number.isSafeInteger(size) || size < 0 || this.entries.length >= this.count || size + this.bytes > this.capacity) return false;
     this.bytes += size;
     this.entries.push({ value, size, at: performance.now() });
     return true;

@@ -55,6 +55,12 @@ test("large voice rosters scroll separately from messages and keep the composer 
     }, count);
     const tiles = page.locator(".voice-person");
     await expect(tiles).toHaveCount(count);
+    const buttons = page.getByRole("button", { name: "Join call", exact: true });
+    await expect(buttons).toHaveCount(2);
+    for (const join of await buttons.all()) {
+      await expect(join).toBeEnabled({ enabled: count < 64 });
+    }
+    await expect(page.locator(".voice-heading time")).toHaveText(/^06:2\d$/);
     for (const [width, height] of [[1440, 900], [1280, 720], [960, 680], [768, 720], [390, 740], [320, 640]] as const) {
       await page.setViewportSize({ width, height });
       const dimensions = await page.evaluate(() => {
@@ -90,9 +96,11 @@ test("Strict Mode replays effects without duplicate ringing, unbounded cards or 
       signing_public_key_b64: Buffer.alloc(32).toString("base64") }],
   } }));
   let reads = 0;
+  let unavailable = false;
   await page.route("**/api/groups/*/calls/active", (route) => {
     const group_id = new URL(route.request().url()).pathname.split("/")[3]!;
     reads++;
+    if (unavailable) return route.fulfill({ status: 503 });
     return route.fulfill({ json: { call_limit: 1, calls: [{
       call_id: "00000000-0000-4000-8000-00000000001" + group_id.slice(-1),
       group_id, slot: 1, created_at: new Date().toISOString(), dismissed: false, participation: null,
@@ -115,6 +123,14 @@ test("Strict Mode replays effects without duplicate ringing, unbounded cards or 
   expect(await resources(page)).toEqual({ contexts: 1, mics: 0, peers: 0, players: 0 });
   expect(await page.evaluate(() => window.voiceProbe.contexts.length)).toBe(1);
   expect(await page.evaluate(() => window.voiceProbe.attempts)).toBe(0);
+  unavailable = true;
+  await page.evaluate(async (url) => (await import(url) as typeof Lifecycle).heartbeat(), path);
+  await expect(incoming(page)).toHaveCount(0, { timeout: 7000 });
+  await released(page);
+  unavailable = false;
+  await page.evaluate(async (url) => (await import(url) as typeof Lifecycle).heartbeat(), path);
+  await expect(incoming(page)).toHaveCount(8);
+  expect(await resources(page)).toEqual({ contexts: 1, mics: 0, peers: 0, players: 0 });
   await page.evaluate(async (url) => (await import(url) as typeof Lifecycle).unmount(), path);
   await released(page);
   await expect.poll(() => page.evaluate(async () => (await navigator.locks.query()).held?.length)).toBe(0);

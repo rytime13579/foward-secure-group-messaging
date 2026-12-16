@@ -208,6 +208,8 @@ test("failed capture and unavailable relay fail closed, repeated actions, hardwa
   await other.goto("/");
   await expect(button(other, "Call")).toBeDisabled();
   await expect(button(other, "Call")).toHaveAttribute("title", /another tab/);
+  await expect.poll(() => other.evaluate(() => window.voiceProbe.sockets
+    .filter((socket) => socket.readyState === WebSocket.OPEN).map((socket) => socket.protocol))).toEqual([""]);
   for (let i = 0; i < 3; i++) {
     await expect(button(first, "Call")).toBeEnabled();
     await button(first, "Call").evaluate((node: HTMLButtonElement) => { node.click(); node.click(); });
@@ -215,6 +217,8 @@ test("failed capture and unavailable relay fail closed, repeated actions, hardwa
     await expect.poll(calls).toBe(1);
     await sync(other);
     await expect(button(other, "Call")).toBeDisabled();
+    expect(await first.evaluate(() => window.voiceProbe.sockets
+      .filter((socket) => socket.readyState === WebSocket.OPEN).map((socket) => socket.protocol))).toEqual(["voice.v1"]);
     expect(await other.evaluate(() => window.voiceProbe.attempts)).toBe(0);
     expect(starts).toBe(i + 2);
     if (i === 2) {
@@ -231,6 +235,8 @@ test("failed capture and unavailable relay fail closed, repeated actions, hardwa
   }
   await first.close();
   await expect(button(other, "Call")).toBeEnabled({ timeout: 12_000 });
+  expect(await other.evaluate(() => window.voiceProbe.sockets
+    .filter((socket) => socket.readyState === WebSocket.OPEN).map((socket) => socket.protocol))).toEqual(["voice.v1"]);
   await start(other);
   await button(other, "Leave call").click();
   await released(other);

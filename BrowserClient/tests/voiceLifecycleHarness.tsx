@@ -41,6 +41,8 @@ root.render(<StrictMode><TestWorkspace /></StrictMode>);
 
 export function counts() { return { mounts, cleanups }; }
 
+export function heartbeat() { current?.sync(true); }
+
 export function repeatStart() {
   if (!current) throw new Error("Missing voice owner");
   const room = current.directory.rooms.get("room0");

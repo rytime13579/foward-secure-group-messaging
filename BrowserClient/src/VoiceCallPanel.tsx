@@ -111,6 +111,7 @@ export function VoiceStatus({ voice, selected, open }: {
 }) {
   const { session, directory, error } = useVoiceView(voice);
   const room = session && directory.rooms.get(session.groupId);
+  const notice = error || (selected && directory.rooms.get(selected)?.notice);
   const compact = session && (selected !== session.groupId || !room?.calls.some((call) => call.call_id === session.callId));
   return (
     <>
@@ -124,7 +125,7 @@ export function VoiceStatus({ voice, selected, open }: {
           <Controls voice={voice} session={session} />
         </section>
       )}
-      {error && <div className="workspace-alert voice-alert" role="alert">{error}
+      {notice && <div className="workspace-alert voice-alert" role="alert">{notice}
         <button type="button" onClick={() => voice.clearError()}>Dismiss</button>
       </div>}
     </>

@@ -4,10 +4,12 @@ import type { AudioStatus, VoiceAudio } from "./voiceAudio";
 import { audioDescription, candidate } from "./voiceProfile";
 import type { Description } from "./voiceProfile";
 import { VoiceQueue } from "./voiceQueue";
+import { bytes } from "./voiceSignaling";
 import type { SignedSignal, VoiceSignaling } from "./voiceSignaling";
 import type { VoiceIdentity, VoicePeer } from "./voiceTypes";
 
 type Ice = VoiceSignal["payload"] | null;
+const iceSize = (ice: Ice) => bytes(JSON.stringify(ice));
 
 class Negotiation {
   local?: Description;
@@ -221,7 +223,7 @@ export class VoicePeerConnection {
     const ice = item?.candidate ? { candidate: item.candidate, sdpMid: item.sdpMid,
       sdpMLineIndex: item.sdpMLineIndex ?? 0, usernameFragment: item.usernameFragment } : null;
     if (!current.local) {
-      if (!current.localIce.push(ice, ice ? ice.candidate.length + 384 : 1)) this.recoverIn(1000);
+      if (!current.localIce.push(ice, iceSize(ice))) this.recoverIn(1000);
       return;
     }
     try {
@@ -275,7 +277,7 @@ export class VoicePeerConnection {
     } else if (current && !current.receivedEnd) {
       const ice = type === "voice.signal.ice_complete" ? null : payload;
       if (current.remote) await this.addIce(current, ice);
-      else if (!current.remoteIce.push(ice, JSON.stringify(ice).length)) this.recoverIn(1000);
+      else if (!current.remoteIce.push(ice, iceSize(ice))) this.recoverIn(1000);
     }
   }
 
