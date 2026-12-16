@@ -35,6 +35,27 @@ services:
     <<: *server
     environment:
       <<: *server-environment
+      VOICE_MAX_PARTICIPANTS: "${VOICE_MAX_PARTICIPANTS:-20}"
+      VOICE_MAX_CALLS_PER_GROUP: "${VOICE_MAX_CALLS_PER_GROUP:-1}"
+      VOICE_MAX_DEVICES_PER_ACCOUNT: "${VOICE_MAX_DEVICES_PER_ACCOUNT:-1}"
+      VOICE_RECONNECT_SECONDS: "${VOICE_RECONNECT_SECONDS:-45}"
+      VOICE_CLEANUP_SECONDS: "${VOICE_CLEANUP_SECONDS:-10}"
+      VOICE_HISTORY_SECONDS: "${VOICE_HISTORY_SECONDS:-300}"
+      VOICE_ACTIONS_PER_MINUTE: "${VOICE_ACTIONS_PER_MINUTE:-120}"
+      VOICE_CREDENTIALS_PER_MINUTE: "${VOICE_CREDENTIALS_PER_MINUTE:-6}"
+      VOICE_SIGNALS_PER_MINUTE: "${VOICE_SIGNALS_PER_MINUTE:-1200}"
+      VOICE_SIGNAL_BYTES_PER_MINUTE: "${VOICE_SIGNAL_BYTES_PER_MINUTE:-4194304}"
+      VOICE_FRAME_BYTES: "${VOICE_FRAME_BYTES:-49152}"
+      VOICE_SDP_BYTES: "${VOICE_SDP_BYTES:-32768}"
+      VOICE_CANDIDATE_BYTES: "${VOICE_CANDIDATE_BYTES:-2048}"
+      VOICE_QUEUE_SIZE: "${VOICE_QUEUE_SIZE:-64}"
+      VOICE_SOCKETS_PER_WORKER: "${VOICE_SOCKETS_PER_WORKER:-512}"
+      TURN_SHARED_SECRET: "${TURN_SHARED_SECRET:-}"
+      TURN_HOST: "${TURN_HOST:-localhost}"
+      TURN_PORT: "${TURN_PORT:-3478}"
+      TURN_TLS_ENABLED: "${TURN_TLS_ENABLED:-false}"
+      TURN_TLS_PORT: "${TURN_TLS_PORT:-5349}"
+      TURN_CREDENTIAL_SECONDS: "${TURN_CREDENTIAL_SECONDS:-900}"
       MEDIA_STORAGE_ENDPOINT: ${MEDIA_STORAGE_ENDPOINT:-}
       MEDIA_STORAGE_REGION: ${MEDIA_STORAGE_REGION:-}
       MEDIA_STORAGE_BUCKET: ${MEDIA_STORAGE_BUCKET:-}
@@ -63,6 +84,59 @@ services:
       timeout: 3s
       retries: 30
 
+  coturn:
+    profiles: ["voice"]
+    image: coturn/coturn:4.19.2-r0@sha256:ccdbc51e6f072130b0fc9eebda21f8d026d0a25581746c52557e887818011a3f
+    entrypoint: ["/bin/sh", "/opt/turn/start.sh"]
+    command: []
+    networks: [relay]
+    read_only: true
+    cap_drop: [ALL]
+    # The pinned turnserver executable carries this file capability.
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 128
+    mem_limit: 256m
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,mode=1777
+      - /var/lib/coturn:rw,noexec,nosuid,nodev,size=4m,mode=1777
+    volumes:
+      - ./coturn:/opt/turn:ro
+      - type: bind
+        source: ${TURN_TLS_DIRECTORY:-./coturn}
+        target: /run/turn-tls
+        read_only: true
+        bind:
+          create_host_path: false
+    environment:
+      TURN_SHARED_SECRET: "${TURN_SHARED_SECRET:-}"
+      TURN_MODE: "${TURN_MODE:-development}"
+      TURN_REALM: "${TURN_REALM:-localhost}"
+      TURN_BIND_ADDRESS: "${TURN_BIND_ADDRESS:-127.0.0.1}"
+      TURN_LISTEN_IP: "${TURN_LISTEN_IP:-0.0.0.0}"
+      TURN_RELAY_IP: "${TURN_RELAY_IP:-}"
+      TURN_PUBLIC_IP: "${TURN_PUBLIC_IP:-}"
+      TURN_PORT: "${TURN_PORT:-3478}"
+      TURN_MIN_PORT: "${TURN_MIN_PORT:-49160}"
+      TURN_MAX_PORT: "${TURN_MAX_PORT:-49223}"
+      TURN_TLS_ENABLED: "${TURN_TLS_ENABLED:-false}"
+      TURN_TLS_PORT: "${TURN_TLS_PORT:-5349}"
+      TURN_USER_QUOTA: "${TURN_USER_QUOTA:-48}"
+      TURN_TOTAL_QUOTA: "${TURN_TOTAL_QUOTA:-64}"
+      TURN_MAX_BPS: "${TURN_MAX_BPS:-128000}"
+      TURN_BPS_CAPACITY: "${TURN_BPS_CAPACITY:-8192000}"
+    ports:
+      - "${TURN_BIND_ADDRESS:-127.0.0.1}:${TURN_PORT:-3478}:${TURN_PORT:-3478}/udp"
+      - "${TURN_BIND_ADDRESS:-127.0.0.1}:${TURN_PORT:-3478}:${TURN_PORT:-3478}/tcp"
+      - "${TURN_BIND_ADDRESS:-127.0.0.1}:${TURN_TLS_PORT:-5349}:${TURN_TLS_PORT:-5349}/tcp"
+      - "${TURN_BIND_ADDRESS:-127.0.0.1}:${TURN_MIN_PORT:-49160}-${TURN_MAX_PORT:-49223}:${TURN_MIN_PORT:-49160}-${TURN_MAX_PORT:-49223}/udp"
+    healthcheck:
+      test: ["CMD-SHELL", 'turnutils_stunclient -p "$$TURN_PORT" "$$(hostname -i | awk ''{print $$1}'')" 2>&1 | grep -qi "reflexive addr"']
+      interval: 5s
+      timeout: 4s
+      retries: 6
+      start_period: 3s
+
   web:
     build:
       context: .
@@ -86,3 +160,6 @@ services:
 volumes:
   chat-data:
   web-data:
+
+networks:
+  relay:
