@@ -3,8 +3,8 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Response
 
-from ..schemas.voice import ActiveCalls, CallView, VoicePeer
-from ..services import voice
+from ..schemas.voice import ActiveCalls, CallView, TurnCredentials, VoicePeer
+from ..services import turn, voice
 from .browser_auth import BrowserRoute, Cookie
 from .groups import Database, GroupId
 
@@ -63,3 +63,10 @@ def participants(call_id: UUID, db: Database, token: Cookie) -> list[VoicePeer]:
     """List current authorized participants and their signaling readiness."""
     with voice.access(db, token, call_id) as caller:
         return voice.roster(db, caller, voice.require_call(db, caller, call_id))
+
+
+@router.post("/calls/{call_id}/turn-credentials", response_model_exclude_none=True)
+def turn_credentials(call_id: UUID, db: Database, token: Cookie, relay_only: bool = False) -> TurnCredentials:
+    """Issue or renew temporary ICE credentials only for this session's active device lease."""
+    with voice.access(db, token, call_id, credentials=True) as caller:
+        return turn.credentials(db, caller, voice.require_call(db, caller, call_id), relay_only)

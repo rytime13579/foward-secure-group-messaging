@@ -7,7 +7,7 @@ from fastapi import FastAPI
 
 from .routes.router import router
 from .services.live_updates import LiveUpdates
-from .services.voice_cleanup import maintain
+from .services.voice_maintenance import maintain
 
 
 @asynccontextmanager

@@ -30,6 +30,7 @@ def test_swagger_and_openapi_contract() -> None:
         (call + "/leave", "post"): ("204", None),
         (call + "/decline", "post"): ("204", None),
         (call + "/participants", "get"): ("200", None),
+        (call + "/turn-credentials", "post"): ("200", "TurnCredentials"),
     }
     attachment_base = group + "/attachments"
     attachment = attachment_base + "/{attachment_id}"

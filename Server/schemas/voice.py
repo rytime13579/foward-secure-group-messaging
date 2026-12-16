@@ -2,7 +2,7 @@ from datetime import datetime
 from typing import Literal
 from uuid import UUID
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class VoicePeer(BaseModel):
@@ -51,3 +51,16 @@ class DepartureNotice(BaseModel):
     group_id: str
     device_id: str
     generation: UUID
+
+
+class IceServer(BaseModel):
+    urls: list[str]
+    username: str | None = Field(default=None, repr=False)
+    credential: str | None = Field(default=None, repr=False)
+
+
+class TurnCredentials(BaseModel):
+    ice_servers: list[IceServer]
+    ice_transport_policy: Literal["all", "relay"]
+    expires_at: datetime
+    renew_at: datetime

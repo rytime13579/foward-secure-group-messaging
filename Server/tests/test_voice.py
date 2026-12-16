@@ -14,7 +14,7 @@ from Server.models import (
     VoiceParticipant, VoiceRequestWindow,
 )
 from Server.schemas.voice import VoicePeer
-from Server.services import group_access, voice_cleanup
+from Server.services import group_access, voice_maintenance
 from Server.services.groups import store_epoch
 
 from .test_browser_auth import HEADERS, ORIGIN, browser_settings as browser_settings
@@ -142,12 +142,12 @@ def test_stale_restart_expiry_and_bounded_history(room: Room, engine: Engine) ->
     now = datetime.now(UTC)
     with Session(engine) as db, db.begin():
         db.get_one(BrowserSession, b.session_id).expires_at = now - timedelta(seconds=1)
-    voice_cleanup.sweep(now)
+    voice_maintenance.sweep(now)
     assert a.active(c)[0].participant_count == 1
-    voice_cleanup.sweep(now + timedelta(seconds=get_voice_settings().reconnect_seconds + 1))
+    voice_maintenance.sweep(now + timedelta(seconds=get_voice_settings().reconnect_seconds + 1))
     assert a.active(c) == []
     assert a.post(c, call, "join").status_code == 409
-    voice_cleanup.sweep(now + timedelta(days=2))
+    voice_maintenance.sweep(now + timedelta(days=2))
     with Session(engine) as db:
         assert db.scalar(select(VoiceCall)) is None
         assert db.scalar(select(VoiceParticipant)) is None

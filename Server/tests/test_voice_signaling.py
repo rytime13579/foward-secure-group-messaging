@@ -26,7 +26,7 @@ from Server.routes.browser_live import VOICE_PROTOCOL
 from Server.schemas.public_key_package import encode_binary
 from Server.schemas.voice import CallNotice, CallView, DepartureNotice, PeerNotice, VoicePeer
 from Server.schemas.voice_signal import Bound, OUTBOUND, Outbound, Rejected, SignedSignal, parse_frame
-from Server.services import browser_presence, group_access, voice_cleanup, voice_signaling
+from Server.services import browser_presence, group_access, voice_maintenance, voice_signaling
 from Server.services.browser_auth import COOKIE
 from Server.services.live_updates import VoiceInbox
 
@@ -290,7 +290,7 @@ def test_disconnect_rebind_and_rejoin_reject_delayed_frames(live: Room, engine: 
         assert b.active(c)[0].participant_count == 2
         with connect(c, b) as replacement:
             with ThreadPoolExecutor(max_workers=1) as pool:
-                cleanup = pool.submit(voice_cleanup.sweep)
+                cleanup = pool.submit(voice_maintenance.sweep)
                 recovered = bind(replacement, call, peer)
                 cleanup.result(timeout=5)
             assert recovered.generation != peer.generation and recovered.joined_at == peer.joined_at
@@ -319,7 +319,7 @@ def test_disconnect_rebind_and_rejoin_reject_delayed_frames(live: Room, engine: 
             old = datetime.now(UTC) - timedelta(seconds=20)
             participant = db.get_one(VoiceParticipant, b.device_id)
             participant.last_activity_at, participant.expires_at = old, old + timedelta(seconds=5)
-        voice_cleanup.sweep()
+        voice_maintenance.sweep()
         assert isinstance(event(alice), DepartureNotice)
         with connect(c, b) as expired:
             request_bind(expired, call, fresh)
@@ -350,7 +350,7 @@ def test_revocation_instructions_and_queued_frame_reauthorization(live: Room, en
         elif action == "expire":
             with Session(engine) as db, db.begin():
                 db.get_one(BrowserSession, b.session_id).expires_at = datetime.now(UTC) - timedelta(seconds=1)
-            voice_cleanup.sweep()
+            voice_maintenance.sweep()
         else:
             with Session(engine) as db, db.begin():
                 _ = db.execute(delete(EpochMember).where(EpochMember.group_id == "lounge"))
