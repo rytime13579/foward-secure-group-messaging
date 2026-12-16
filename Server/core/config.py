@@ -217,6 +217,7 @@ class VoiceSettings(BaseSettings):
     sdp_bytes: int = Field(default=32768, ge=1024, le=49152)
     candidate_bytes: int = Field(default=2048, ge=256, le=2048)
     queue_size: int = Field(default=64, ge=1, le=256)
+    sockets_per_worker: int = Field(default=512, ge=1, le=4096)
 
 
 @lru_cache(maxsize=1)

@@ -185,3 +185,23 @@ def test_simultaneous_sibling_admissions_across_groups(room: Room) -> None:
     assert sorted(r.status_code for r in results) == [200, 409]
     assert sum(device.active(c, group)[0].participant_count
                for device, group in ((room.alice, GROUP), (room.outsider, OTHER))) == 3
+
+
+def test_maintenance_shutdown(monkeypatch: pytest.MonkeyPatch) -> None:
+    from threading import Event
+
+    started, stopped = Event(), Event()
+
+    async def track_maintenance() -> None:
+        import asyncio
+
+        try:
+            started.set()
+            _ = await asyncio.Event().wait()
+        finally:
+            stopped.set()
+
+    monkeypatch.setattr("Server.main.maintain", track_maintenance)
+    with TestClient(app, base_url=ORIGIN):
+        assert started.wait(2) and not stopped.is_set()
+    assert stopped.is_set()
