@@ -18,6 +18,7 @@ from .package_claim import PackageClaim
 from .personal_history import HistoryBackup, HistoryEntry
 from .registration_challenge import RegistrationChallenge
 from .user import User
+from .voice import VoiceCall, VoiceDismissal, VoiceParticipant, VoiceRequestWindow
 
 __all__ = [
     "AttachmentPart",
@@ -49,4 +50,8 @@ __all__ = [
     "Message",
     "PackageClaim",
     "User",
+    "VoiceCall",
+    "VoiceDismissal",
+    "VoiceParticipant",
+    "VoiceRequestWindow",
 ]

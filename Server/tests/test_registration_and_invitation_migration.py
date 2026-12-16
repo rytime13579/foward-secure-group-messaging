@@ -50,8 +50,10 @@ MERGED = "0012_merge_people_and_rotation"
 GROUP_ACCESS = "0013_account_group_access"
 ROOT_DEVICE = "0014_browser_root_device"
 APPROVED_LOGIN_HISTORY = "0015_approved_login_history"
-HEAD = "0016_media_attachments"
+MEDIA = "0016_media_attachments"
+HEAD = "0017_voice_calls"
 NEW_TABLES = {
+    "voice_calls", "voice_participants", "voice_dismissals", "voice_request_windows",
     "media_attachments", "attachment_parts", "message_attachments", "attachment_recipients", "attachment_request_windows",
     "registration_challenges", "api_credentials", "group_invitations", "membership_deliveries",
     "browser_accounts", "browser_devices", "browser_sessions", "browser_login_requests", "history_backups", "history_entries",
@@ -109,7 +111,9 @@ def test_revision_and_metadata() -> None:
     scripts = ScriptDirectory.from_config(config())
     assert scripts.get_heads() == [HEAD]
     revision = scripts.get_revision(HEAD)
-    assert revision is not None and revision.down_revision == APPROVED_LOGIN_HISTORY
+    assert revision is not None and revision.down_revision == MEDIA
+    media = scripts.get_revision(MEDIA)
+    assert media is not None and media.down_revision == APPROVED_LOGIN_HISTORY
     history_revision = scripts.get_revision(APPROVED_LOGIN_HISTORY)
     assert history_revision is not None and history_revision.down_revision == ROOT_DEVICE
     root_device = scripts.get_revision(ROOT_DEVICE)
@@ -147,9 +151,9 @@ def test_revision_and_metadata() -> None:
 @pytest.mark.parametrize(
     "previous",
     [None, INITIAL, SIGNUP, DELIVERY, BROWSER, RETENTION, HISTORY, PAIRING,
-     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION), MERGED, GROUP_ACCESS, ROOT_DEVICE, APPROVED_LOGIN_HISTORY],
+     POLICY, INVITATIONS, PRESENCE, ROTATION, PEOPLE, (PEOPLE, ROTATION), MERGED, GROUP_ACCESS, ROOT_DEVICE, APPROVED_LOGIN_HISTORY, MEDIA],
     ids=["fresh", "initial", "signup", "delivery", "browser", "retention", "history", "pairing",
-         "policy", "invitations", "presence", "rotation", "people", "both-heads", "merged", "group-access", "root-device", "approved-login-history"],
+         "policy", "invitations", "presence", "rotation", "people", "both-heads", "merged", "group-access", "root-device", "approved-login-history", "media"],
 )
 def test_upgrade_paths(migration_engine: Engine, previous: str | tuple[str, ...] | None) -> None:
     message_id = uuid4()
@@ -168,7 +172,7 @@ def test_upgrade_paths(migration_engine: Engine, previous: str | tuple[str, ...]
                 group_id="chat", group_name="Original", founder_user_id="alice",
             ))
 
-        if previous == APPROVED_LOGIN_HISTORY:
+        if previous in (APPROVED_LOGIN_HISTORY, MEDIA):
             _ = conn.execute(insert(GroupEpoch).values(group_id="chat", epoch=0))
             _ = conn.execute(insert(Message).values(
                 group_id="chat", message_id=message_id, epoch=0, transcript_index=1,
@@ -176,7 +180,7 @@ def test_upgrade_paths(migration_engine: Engine, previous: str | tuple[str, ...]
             ))
         command.upgrade(cfg, "head")
         assert MigrationContext.configure(conn).get_current_revision() == HEAD
-        if previous == APPROVED_LOGIN_HISTORY:
+        if previous in (APPROVED_LOGIN_HISTORY, MEDIA):
             message = conn.execute(select(Message.ciphertext, Message.encrypted_sender_data).where(
                 Message.message_id == message_id,
             )).one()

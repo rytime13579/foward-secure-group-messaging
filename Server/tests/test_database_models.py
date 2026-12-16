@@ -15,6 +15,16 @@ from Server.core.database import Base
 
 
 COLUMNS = {
+    "voice_calls": {"call_id": "UUID", "group_id": "TEXT", "slot": "INTEGER", "creator_account_id": "UUID",
+                    "creator_device_id": "TEXT", "created_at": "TIMESTAMP WITH TIME ZONE",
+                    "ended_at": "TIMESTAMP WITH TIME ZONE", "active": "BOOLEAN"},
+    "voice_participants": {"device_id": "TEXT", "account_id": "UUID", "account_slot": "INTEGER", "call_id": "UUID",
+                           "active": "BOOLEAN", "session_id": "UUID", "generation": "UUID", "socket_id": "UUID",
+                           "last_sequence": "BIGINT", "joined_at": "TIMESTAMP WITH TIME ZONE",
+                           "last_activity_at": "TIMESTAMP WITH TIME ZONE", "expires_at": "TIMESTAMP WITH TIME ZONE"},
+    "voice_dismissals": {"call_id": "UUID", "device_id": "TEXT"},
+    "voice_request_windows": {"account_id": "UUID", "minute": "BIGINT", "actions": "INTEGER",
+                              "credentials": "INTEGER", "signals": "INTEGER", "signal_bytes": "BIGINT"},
     "media_attachments": {
         "attachment_id": "UUID", "reservation_id": "UUID", "group_id": "TEXT", "account_id": "UUID",
         "device_id": "TEXT", "storage_key": "TEXT", "plaintext_bytes": "BIGINT", "ciphertext_bytes": "BIGINT",
@@ -129,6 +139,8 @@ COLUMNS = {
 }
 
 NULLABLE = {
+    "voice_calls": {"creator_account_id", "creator_device_id", "ended_at"},
+    "voice_participants": {"socket_id"},
     "media_attachments": {"actual_bytes", "upload_id", "completed_at", "storage_write_until", "cleanup_after", "cleanup_reason"},
     "attachment_parts": {"etag"},
     "device_join_requests": {"joined_epoch"},
@@ -147,6 +159,10 @@ NULLABLE = {
 }
 
 PRIMARY_KEYS = {
+    "voice_calls": ("call_id",),
+    "voice_participants": ("device_id",),
+    "voice_dismissals": ("call_id", "device_id"),
+    "voice_request_windows": ("account_id",),
     "media_attachments": ("attachment_id",),
     "attachment_parts": ("attachment_id", "number"),
     "message_attachments": ("group_id", "message_id", "position"),
@@ -184,6 +200,17 @@ EPOCH_REFERENCE = (
 )
 
 FOREIGN_KEYS: dict[str, set[tuple[tuple[str, str], ...]]] = {
+    "voice_calls": {
+        (("group_id", "chat_groups.group_id"),),
+        (("creator_account_id", "browser_devices.account_id"), ("creator_device_id", "browser_devices.device_id")),
+    },
+    "voice_participants": {
+        (("call_id", "voice_calls.call_id"), ("active", "voice_calls.active")),
+        (("account_id", "browser_devices.account_id"), ("device_id", "browser_devices.device_id")),
+        (("session_id", "browser_sessions.session_id"),),
+    },
+    "voice_dismissals": {(("call_id", "voice_calls.call_id"),), (("device_id", "browser_devices.device_id"),)},
+    "voice_request_windows": {(("account_id", "browser_accounts.account_id"),)},
     "media_attachments": {
         (("group_id", "chat_groups.group_id"),),
         (("account_id", "browser_devices.account_id"), ("device_id", "browser_devices.device_id")),
@@ -269,6 +296,10 @@ def test_all_models_use_shared_metadata() -> None:
     assert set(Base.metadata.tables) == set(COLUMNS)
 
     classes = (
+        models.VoiceCall,
+        models.VoiceParticipant,
+        models.VoiceDismissal,
+        models.VoiceRequestWindow,
         models.MediaAttachment,
         models.AttachmentPart,
         models.MessageAttachment,
