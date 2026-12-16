@@ -17,6 +17,9 @@ import { connectLiveUpdates } from "./chat/liveUpdates";
 import { conversationTimeline } from "./chat/conversationTimeline";
 import { receiveApprovedHistory } from "./chat/approvedHistory";
 import { getInvitationInbox, People, useRelationships } from "./People";
+import { useVoiceCalls } from "./voice/useVoiceCalls";
+import { VoiceCallButton, VoiceCallPanel, VoiceSettings, VoiceStatus } from "./VoiceCallPanel";
+import { IncomingCallNotification } from "./IncomingCallNotification";
 
 type WorkspacePage = "Friends" | "Inbox" | "Settings" | "Chat";
 const waitingLabels = { approval: "Device approval required", joining: "Joining…" };
@@ -46,6 +49,17 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   const inboxCount = (relationships.data?.inbox.incoming.length ?? 0)
     + invitations.incoming.filter(({ canDecide }) => canDecide).length;
   const { username, device_id: deviceId, device_challenge: challenge } = session;
+  const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
+  const page = destination ?? (group ? "Chat" : "Friends");
+  const groupId = group?.id;
+  const visibleGroup = page === "Chat" ? groupId : undefined;
+  const connection = useVoiceCalls(chat, session, sessionEnded, view.groups, visibleGroup);
+  const voice = connection?.service;
+
+  function openGroup(id: string) {
+    select(id);
+    navigate("Chat");
+  }
 
   useEffect(() => {
     let mounted = true;
@@ -104,7 +118,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
   }, [chat, deviceId, username, sessionEnded]);
 
   useEffect(() => {
-    if (!chat || !deviceId) return;
+    if (!chat || !deviceId || !connection) return;
     let mounted = true;
     async function refresh() {
       if (!chat) return;
@@ -121,12 +135,12 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
     const disconnect = connectLiveUpdates(deviceId, () => {
       refreshPeople();
       void refresh();
-    }, sessionEnded, refreshPeople);
+    }, sessionEnded, refreshPeople, connection.owner ? connection.service : undefined);
     return () => {
       mounted = false;
       disconnect();
     };
-  }, [chat, deviceId, challenge, sessionEnded]);
+  }, [chat, deviceId, challenge, sessionEnded, connection]);
 
   useEffect(() => {
     const retryAt = view.retryAt;
@@ -209,9 +223,6 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
     });
   }
 
-  const group = view.groups.find((item) => item.id === selected) ?? view.groups[0];
-  const page = destination ?? (group ? "Chat" : "Friends");
-  const groupId = group?.id;
   const epoch = group?.epoch;
   const waiting = group?.waiting;
   useEffect(() => {
@@ -305,10 +316,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
                 aria-label={item.name}
                 aria-description={item.waiting ? waitingLabels[item.waiting] : undefined}
                 aria-current={page === "Chat" && groupId === item.id ? "page" : undefined}
-                onClick={() => {
-                  select(item.id);
-                  navigate("Chat");
-                }}>
+                onClick={() => openGroup(item.id)}>
                 {item.name}
                 {item.waiting && <small className="group-participation">{waitingLabels[item.waiting]}</small>}
               </button>
@@ -327,9 +335,12 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
       <div className="workspace">
         <header className="workspace-header">
           <h1>{page === "Chat" ? group?.name : page}</h1>
+          {visibleGroup && voice && <VoiceCallButton voice={voice} groupId={visibleGroup} />}
           <button type="button" disabled={!chat || busy} onClick={() => void perform(async () => {})}>Sync chat</button>
         </header>
         <main className="workspace-content">
+          {voice && <VoiceStatus voice={voice} selected={visibleGroup} open={openGroup} />}
+          {voice && <IncomingCallNotification voice={voice} open={openGroup} />}
           {accountError && <p className="workspace-alert" role="alert">{accountError}</p>}
           {chatError && <p className="workspace-alert" role="alert">{chatError}</p>}
           {deviceId && <BrowserSignInRequests account={username} deviceId={deviceId} update={peopleUpdate}
@@ -342,7 +353,8 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
             invite={(id, accountId, report) => perform((service) => service.inviteFriend(id, accountId), report)}
             actOnInvitation={(action: "accept" | "decline" | "enroll", invitation: Invitation, report) =>
               perform((service) => service[action](invitation), report)} />
-          <Settings visible={page === "Settings"} deviceId={deviceId} sessionEnded={sessionEnded} account={children}>
+          <Settings visible={page === "Settings"} deviceId={deviceId} sessionEnded={sessionEnded}
+            account={<>{voice && <VoiceSettings voice={voice} />}{children}</>}>
             <fieldset disabled={!chat || busy}>
               <section className="people-panel" aria-label="Personal history">
                 <h2>Personal history</h2>
@@ -396,6 +408,7 @@ export function GroupChatPanel({ session, sessionEnded, accountError, children }
           {group && !group.waiting && (
             <div className="chat-layout" hidden={page !== "Chat"}>
               <section key={group.id} className="conversation" aria-label="Conversation">
+                {voice && page === "Chat" && <VoiceCallPanel voice={voice} groupId={group.id} />}
                 <p className="chat-epoch">{group.epoch === null ? "Membership ended" : "Epoch " + group.epoch}</p>
                 <div className="thread" ref={thread} tabIndex={0} onScroll={(event) => {
                   const list = event.currentTarget;

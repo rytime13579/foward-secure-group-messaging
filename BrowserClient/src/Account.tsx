@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { GroupChatPanel } from "./GroupChatPanel";
 import { PendingSignIn } from "./BrowserSignIn";
 import {
   authenticate, BrowserAuthError, enrollBrowser, getSession, renewSession, signOut,
 } from "./chat/browserAuth";
 import type { BrowserSession } from "./chat/browserAuth";
+
+const GroupChatPanel = lazy(async () => ({ default: (await import("./GroupChatPanel")).GroupChatPanel }));
 
 export function Account({ securityAvailable }: { securityAvailable: boolean }) {
   const [session, setSession] = useState<BrowserSession | null>(null);
@@ -90,16 +91,18 @@ export function Account({ securityAvailable }: { securityAvailable: boolean }) {
 
   if (session) {
     return (
-      <GroupChatPanel key={session.device_id} session={session} sessionEnded={clearSession} accountError={error}>
-        <section className="people-panel" aria-label="Account">
-          <h2>Account</h2>
-          <p>Device ID <code>{session.device_id}</code></p>
-          <div className="actions">
-            <button disabled={busy} onClick={() => void perform(async () => setSession(await renewSession()))}>Renew session</button>
-            <button disabled={busy} onClick={() => void leave()}>Sign out</button>
-          </div>
-        </section>
-      </GroupChatPanel>
+      <Suspense fallback={<main className="sign-in" role="status">Opening group chat…</main>}>
+        <GroupChatPanel key={session.device_id} session={session} sessionEnded={clearSession} accountError={error}>
+          <section className="people-panel" aria-label="Account">
+            <h2>Account</h2>
+            <p>Device ID <code>{session.device_id}</code></p>
+            <div className="actions">
+              <button disabled={busy} onClick={() => void perform(async () => setSession(await renewSession()))}>Renew session</button>
+              <button disabled={busy} onClick={() => void leave()}>Sign out</button>
+            </div>
+          </section>
+        </GroupChatPanel>
+      </Suspense>
     );
   }
 
