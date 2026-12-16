@@ -15,8 +15,8 @@ from .turn_protocol import connection
 from .voice_stack import VoiceStack, isolated_stack
 
 
-def credential(stack: VoiceStack, *, at: datetime | None = None) -> IceServer:
-    return issue(stack.settings, uuid4(), at or datetime.now(UTC), relay_only=True).ice_servers[0]
+def credential(stack: VoiceStack) -> IceServer:
+    return issue(stack.settings, uuid4(), datetime.now(UTC), relay_only=True).ice_servers[0]
 
 
 @pytest.fixture(scope="module")
@@ -54,14 +54,25 @@ def test_wrong_password_and_expired_credentials_fail_new_allocations(relay: Voic
     bad = IceServer(urls=good.urls, username=good.username, credential="incorrect")
     with connection(relay.port) as client:
         assert client.allocate(bad, expected_error=401) is None
-    expiring = credential(relay, at=datetime.now(UTC) - timedelta(seconds=898))
-    with connection(relay.port) as client:
-        assert client.allocate(expiring)
-        client.refresh(0)
-    sleep(3)
-    with connection(relay.port) as client:
-        assert client.allocate(expiring, expected_error=401) is None
-    assert good.credential and good.credential not in relay.compose("logs", "--no-color", "coturn")
+    account = uuid4()
+    near_expiry = issue(relay.settings, account, datetime.now(UTC) - timedelta(seconds=895), relay_only=True)
+    expiring = near_expiry.ice_servers[0]
+    with connection(relay.port) as original:
+        assert original.allocate(expiring)
+        sleep(6)
+        with connection(relay.port) as client:
+            assert client.allocate(expiring, expected_error=401) is None
+        # Coturn caches the authentication key on an established allocation.
+        # Expiry is not a reliable revocation mechanism for that allocation.
+        original.refresh(600)
+        renewed = issue(relay.settings, account, datetime.now(UTC), relay_only=True).ice_servers[0]
+        with connection(relay.port) as replacement:
+            assert replacement.allocate(renewed)
+            replacement.refresh(0)
+        original.refresh(0)
+    logs = relay.compose("logs", "--no-color", "coturn")
+    for used in (expiring, renewed):
+        assert used.credential and used.credential not in logs
 
 
 def test_deny_private_loopback_link_local_and_multicast_permissions(relay: VoiceStack) -> None:
