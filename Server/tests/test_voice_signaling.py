@@ -130,16 +130,34 @@ def test_only_valid_audio_sdp_and_typed_ice_are_accepted(room: Room) -> None:
     candidate = message(call, call.participation, target, 2, "ice_candidate")
     assert isinstance(parse_frame(signed(a, offer)), SignedSignal)
     assert isinstance(parse_frame(signed(a, candidate)), SignedSignal)
+    for valid in (
+        CANDIDATE.replace("192.0.2.1", "2391f08d-551c-4040-858f-1bde7cc6731e.local"),
+        CANDIDATE.replace("udp", "TCP").replace("192.0.2.1", "2001:db8::1") + " tcptype active",
+        CANDIDATE.replace("host", "relay") + " raddr 0.0.0.0 rport 0 network-cost 50",
+    ):
+        trickle = replace(candidate, payload=candidate.payload | {"candidate": valid})
+        assert isinstance(parse_frame(signed(a, trickle)), SignedSignal)
+        inline = replace(offer, payload={"sdp": SDP + "a=" + valid + "\r\n"})
+        assert isinstance(parse_frame(signed(a, inline)), SignedSignal)
+    password = "a=ice-pwd:abcdefghijklmnopqrstuvwxyz\r\n"
+    session_ice = SDP.replace(password, "").replace("m=audio", password + "m=audio")
+    assert isinstance(parse_frame(signed(a, replace(offer, payload={"sdp": session_ice}))), SignedSignal)
+    with pytest.raises(ValueError):
+        _ = parse_frame(signed(a, replace(offer, type="voice.signal.answer")))
     for malformed in (
         SDP.replace("m=audio", "m=video"), SDP.replace("a=fingerprint:", "a=ignored:"),
         SDP.replace("AB:AB:", "00:"), SDP + "m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n",
         SDP + "m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n", SDP + "a=crypto:no\r\n", SDP.replace("TLS/", ""),
-        SDP + "a=" + "x" * 33000,
+        SDP + "a=" + "x" * 33000, SDP.replace("actpass", "active"), SDP.replace("actpass", ""),
+        SDP.replace("abcd", ""), SDP.replace(password, "a=ice-pwd:x\r\n"), SDP + password,
+        SDP.replace("111", "999"), SDP.replace("t=0 0", "t=no"), SDP + "a=candidate:bad\r\n",
     ):
         with pytest.raises(ValueError):
             _ = parse_frame(signed(a, replace(offer, payload={"sdp": malformed})))
     for invalid in ("bytes", CANDIDATE + "\r\nm=video", CANDIDATE.replace("3478", "65536"),
-                    CANDIDATE.replace("192.0.2.1", "invalid"), CANDIDATE.replace(" udp ", " media ")):
+                    CANDIDATE.replace("192.0.2.1", "invalid"), CANDIDATE.replace(" udp ", " media "),
+                    CANDIDATE.replace("abcd", "other"), CANDIDATE.replace("udp", "tcp"),
+                    CANDIDATE + " rport 70000", CANDIDATE + " raddr invalid", CANDIDATE + " generation 1"):
         with pytest.raises(ValueError):
             _ = parse_frame(signed(a, replace(candidate, payload=candidate.payload | {"candidate": invalid})))
     raw = signed(a, offer)
