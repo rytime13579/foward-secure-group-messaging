@@ -11,13 +11,17 @@ import sys
 class ResetOptions(argparse.Namespace):
     yes: bool = False
     restart: bool = False
+    env_file: Path | None = None
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
         description=(
             "Remove the Compose stack and its volumes, including all PostgreSQL "
-            "data and Caddy certificates. Preview the commands by default."
+            "data, call leases, replay and rate limits, and Caddy certificates. "
+            "Stopping coturn clears allocations and temporary configuration. "
+            "The environment file and mounted TURN certificates stay in place. "
+            "Preview the commands by default."
         ),
         epilog=(
             "For a clean browser session, clear the app's site data in each "
@@ -27,11 +31,16 @@ def main() -> int:
     )
     _ = parser.add_argument("--yes", action="store_true", help="Permanently delete the data")
     _ = parser.add_argument("--restart", action="store_true", help="Build and start after deletion")
+    _ = parser.add_argument("--env-file", type=Path, help="Use this Compose environment file instead of .env")
     args = parser.parse_args(namespace=ResetOptions())
 
     root = Path(__file__).resolve().parent
     compose = ["docker", "compose", "--project-directory", str(root), "-f", str(root / "compose.yaml")]
-    commands = [compose + ["down", "--volumes", "--remove-orphans"]]
+    if args.env_file is not None:
+        compose.extend(["--env-file", str(args.env_file.resolve())])
+    # Also stop a previous relay when the profile has since been disabled.
+    # Restart only services enabled by the operator's current configuration.
+    commands = [compose + ["--profile", "voice", "down", "--volumes", "--remove-orphans"]]
     if args.restart:
         commands.append(compose + ["up", "--build", "-d", "--wait"])
 

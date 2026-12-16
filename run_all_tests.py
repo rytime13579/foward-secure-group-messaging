@@ -33,6 +33,7 @@ NPM_PACKAGES = ("SecurityTS", "BrowserClient")
 NPM_DEPS = tuple(f"{name} dependency installation" for name in NPM_PACKAGES)
 CHROMIUM = "Configured Chromium executable"
 PLAYWRIGHT = "Playwright Chromium installation"
+PYTHON_SYNTAX = "Backend, security and project script syntax"
 MEDIA_OFFLINE = "Offline media storage tests"
 LOCAL_CA = "Local Caddy CA retrieval tests"
 MEDIA_LIVE = "Media server integration tests"
@@ -45,6 +46,9 @@ POSTGRES_CREATE = "PostgreSQL migration database creation"
 POSTGRES = "Server tests with PostgreSQL"
 POSTGRES_CLEANUP = "PostgreSQL Compose cleanup"
 POSTGRES_FALLBACK = "Server tests without PostgreSQL"
+VOICE_COMPOSE = "Compose configuration with voice relay"
+VOICE_TURN = "Isolated coturn protocol and relay tests"
+VOICE_RESET = "Isolated voice reset and restart over HTTPS"
 HTTPS = "BrowserClient integration over HTTPS with PostgreSQL"
 BASEDPYRIGHT = "repository-wide BasedPyright"
 WEB_CHECKS = (
@@ -56,9 +60,10 @@ WEB_CHECKS = (
     ("SecurityTS browser TypeScript", ("run", "typecheck:browser"), "SecurityTS"),
 )
 CHECKS = (
-    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, LOCAL_CA, MEDIA_OFFLINE, MEDIA_LIVE, MEDIA_BROWSER,
+    NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, PYTHON_SYNTAX, LOCAL_CA, MEDIA_OFFLINE, MEDIA_LIVE, MEDIA_BROWSER,
     SECURITY_PY, COMPOSE_VERSION, POSTGRES_START,
-    POSTGRES_PORT, POSTGRES_CREATE, POSTGRES, POSTGRES_CLEANUP, POSTGRES_FALLBACK, HTTPS,
+    POSTGRES_PORT, POSTGRES_CREATE, POSTGRES, POSTGRES_CLEANUP, POSTGRES_FALLBACK,
+    VOICE_COMPOSE, VOICE_TURN, VOICE_RESET, HTTPS,
     *(label for label, _, _ in WEB_CHECKS), BASEDPYRIGHT,
 )
 WARNING = re.compile(
@@ -355,7 +360,8 @@ def run_tests(options: Options, report: Report) -> int:
         report.results[MEDIA_BROWSER] = Result("skipped", "enable with --with-media-server")
 
     media_env = {name: value for name, value in os.environ.items() if name.startswith("MEDIA_STORAGE_")}
-    env = {name: value for name, value in os.environ.items() if name not in media_env and not name.startswith("MEDIA_ATTACHMENT_")}
+    env = {name: value for name, value in os.environ.items()
+           if name not in media_env and not name.startswith(("MEDIA_ATTACHMENT_", "TURN_", "VOICE_", "COMPOSE_PROFILES"))}
     env["RUN_POSTGRES_TESTS"] = "0"
     _ = env.setdefault("PYTHONUNBUFFERED", "1")
     for key in ("SERVER_DATABASE_URL", "SERVER_MIGRATION_TEST_URL", "SERVER_PUBLIC_SIGNUP_ENABLED",
@@ -369,6 +375,8 @@ def run_tests(options: Options, report: Report) -> int:
         return 1
 
     results = [
+        check(PYTHON_SYNTAX, (sys.executable, "-m", "compileall", "-q", "Server", "SecurityPY", "SecurityTS/tests",
+                              "run_all_tests.py", "reset_project.py"), env, report),
         check(LOCAL_CA, [*PYTEST, "tests/test_get_ca_certificate.py"], env, report),
         check(MEDIA_OFFLINE, [*PYTEST, *MEDIA_OFFLINE_SUITES], env, report),
     ]
@@ -396,6 +404,10 @@ def run_tests(options: Options, report: Report) -> int:
     results.extend([
         check(SECURITY_PY, [*PYTEST, "SecurityPY/tests"], env, report),
         run_database_suites(env, report),
+        check(VOICE_COMPOSE, ("docker", "compose", "--env-file", ".env.example", "--profile", "voice",
+                              "config", "--quiet"), env, report),
+        check(VOICE_TURN, [*PYTEST, "--no-showlocals", "Server/tests/turn_integration.py"], env, report),
+        check(VOICE_RESET, [*PYTEST, "--no-showlocals", "Server/tests/reset_integration.py"], env, report),
         check(HTTPS, BROWSER_INTEGRATION_SUITE, env, report),
         run_web_suites(npm, env, report),
         check(BASEDPYRIGHT, [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env, report),
