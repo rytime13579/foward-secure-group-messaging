@@ -1,6 +1,6 @@
 # Group voice service
 
-The backend implements browser voice sessions. There is no call UI in this revision. The [BrowserClient integration contract](voice-frontend.md) specifies requests, events, signatures, negotiation, recovery and cleanup.
+Group Chat supports hostless audio calls from an approved browser. See the [browser walkthrough, screenshots and protocol](voice-frontend.md) for call controls, incoming notifications, signed negotiation, recovery and cleanup.
 
 ## Data paths
 
@@ -48,6 +48,8 @@ docker compose ps
 ```
 
 The pinned coturn image runs on a dedicated bridge, with a read-only filesystem, temporary configuration in memory, no persistent user database and a STUN health check. Development requires a loopback host binding and no advertised public IP. An exception for the relay's own isolated container address allows two local TURN allocations to communicate. The Docker gateway and the rest of the private network remain blocked. This setup is for clients on the same machine. No external address discovery service is required.
+
+Open [https://localhost:8443](https://localhost:8443) with two different profiles, accept a group invitation and wait for both clients to apply their signed membership changes. Select **Call** on one device and **Accept** on the other. For a loopback relay check, first select **Settings → Manage devices → Relay only** on both profiles. This applies before the browser creates a peer or gathers ICE candidates. A new choice takes effect on the next call. Leave an existing call before changing it.
 
 ## Public deployment
 
@@ -142,16 +144,31 @@ An authenticated participant may renew at `renew_at`, normally ten minutes into 
 
 **Credential expiry is not a media cutoff.** The [protocol test](../Server/tests/turn_integration.py) demonstrates that the pinned relay rejects expired credentials for a new allocation with 401 while an existing authenticated allocation can still refresh for 600 seconds. Subsequent refreshes can extend it further. Revoking an application session stops issuance but cannot withdraw credentials from the relay. A credential already issued can be used for other permitted destinations until expiry. Quotas and egress controls limit that exposure.
 
+## Troubleshooting
+
+| Symptom | What to check |
+| --- | --- |
+| Call is disabled | Check the tab that owns voice for this device. Complete root approval and group enrollment, then sync the chat. A full slot, another participation or an account request limit can also prevent admission. |
+| The incoming card is silent | Click **Enable call sounds** if shown. Check browser site sound settings, the system output and the tab's mute setting. Keep the signed-in owner tab open. |
+| No local audio | Allow the microphone for this HTTPS origin, check the operating system permission and reconnect any missing input device. Leave and rejoin after hardware loss. |
+| No remote audio | **Signaling ready** describes the live socket. Check **Enable audio**, the selected speakers and the peer's connection status. **Retry audio** initiates fresh ICE checks after bounded recovery. |
+| Voice service unavailable | Verify that the API and coturn use the same separate shared secret and that `docker compose ps` reports healthy services. Check the exact HTTPS origin, clock synchronization, `TURN_HOST`, credentials lifetime and relay quotas. Use quiet Compose validation to avoid printing secrets. |
+| Relay-only connection fails | Confirm the advertised host, UDP relay range, client transport ports, network address translation and trusted certificate for TURN TLS. Try the isolated relay test below. The client keeps the requested policy even if allocation fails. |
+| A peer stays in reconnecting or the call ends | Check connectivity to `/api/browser/live`, WebSocket subprotocol forwarding, session expiry and current group membership. After the grace period, use **Join call** if the call still exists. Wait out any indicated retry interval. |
+
 ## Verification and development reset
 
-Run `python run_all_tests.py` from an activated development environment. The normal run includes PostgreSQL-backed call, authorization, migration and cross-worker tests, Python and TypeScript signatures and interoperability, Docker configuration, real coturn protocol checks and a whole-stack reset. `--with-media-server` adds the existing separately configured development Garage checks. The two standalone infrastructure suites use randomized loopback ports, temporary secrets, private Compose project names and disposable volumes. They require local Docker with Linux containers and access to the pinned images. They need no production certificates, public IP, external STUN service or additional Python dependencies.
+Run `python run_all_tests.py` from an activated development environment. The normal run includes PostgreSQL-backed call, authorization, migration and cross-worker tests, Python and TypeScript signatures and interoperability, Docker configuration, real coturn protocol checks, a whole-stack reset and [browser audio tests](voice-frontend.md#automated-checks). `--with-media-server` adds the separately configured development Garage checks. The standalone infrastructure suites use randomized loopback ports, temporary secrets, private Compose project names and disposable volumes. They require local Docker with Linux containers and access to the pinned images. They need no production certificates, public IP or external STUN service.
 
 ```sh
 python -m pytest -q Server/tests/test_voice.py Server/tests/test_voice_signaling.py Server/tests/test_turn_credentials.py
 python -m pytest -q --no-showlocals Server/tests/turn_integration.py Server/tests/reset_integration.py
+python -m BrowserClient.tests.serve_voice
 npm --prefix SecurityTS run test:interop
 ```
 
 The first command uses the available fixtures and skips PostgreSQL-only cases without the database test environment. Use the full runner for those cases and migrations. The relay suite tests STUN, UDP and TCP allocations, TLS with a temporary verified certificate, bidirectional synthetic data, credential expiry, quotas, address mapping, startup rejection and private peer denial. The reset suite enrolls a device over HTTPS and binds a voice WebSocket through Caddy on both sides of the reset.
+
+The browser suite exercises three independent Chromium contexts in one audio mesh and two contexts forced through coturn on the same host. Larger participant lists are tested separately for layout. Treat the configured size and bandwidth limits as resource ceilings. Measure real devices and the intended network topology before choosing a deployment size.
 
 To **preview** a development reset, run `python reset_project.py --restart`. The optional `--env-file PATH` selects the Compose environment. Adding `--yes` destroys that project's Compose containers and volumes, including **all** application data and Caddy CA material. It stops coturn even if the profile has been disabled since launch. API process exit drops pending events and caches. Database deletion removes participants, counters, dismissals and calls. Coturn's temporary configuration and allocations disappear with its container. Mounted TURN certificates, environment files and external Garage objects remain untouched. With `--restart` the enabled stack builds, migrates and waits for health. Clear browser site data and trust the new development CA as described in the [startup guide](../README.md#start-the-https-stack). Rotate the operator-managed TURN secret separately to invalidate credentials that could still authenticate on a new relay with the same secret.

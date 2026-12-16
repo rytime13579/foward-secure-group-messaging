@@ -1,13 +1,36 @@
-# BrowserClient handoff for voice v1
+# Browser group calls and voice v1
 
-This is a contract for future implementation. No browser call feature is installed. See [server and relay operations](voice.md) for deployment, privacy and resource limits. Use a secure context and the existing HTTPS origin. Treat live notifications as prompts to reconcile authenticated state. They have no offline backlog.
+The React workspace supports audio-only WebRTC calls. [Start the voice-enabled HTTPS stack](../README.md#group-voice-calls) with an independent TURN secret. Use separate browser profiles for different accounts. See [server and relay operations](voice.md) for deployment, privacy, resource limits and [troubleshooting](voice.md#troubleshooting).
+
+## Calling from a group
+
+1. Wait until the device has an approved, verified place in the group. Choose **Call** beside **Sync chat** and allow microphone access. **Connecting...** covers capture, admission, socket binding and initial setup. **In call** means the local device has joined. Each remote tile reports its own audio state.
+2. Other eligible signed-in devices see **Incoming group call** from any workspace page, including Friends, Inbox, Settings or a different group. **Accept** joins and opens the group. **Decline** dismisses the invitation for this device. **Join call** still works later while the call has capacity. A device can participate in one call at a time. If the deployment allows multiple slots, select a numbered call or choose **Start another call**.
+3. **Mute** disables the shared outgoing audio track. **Unmute** enables it again. A participant can listen while muted. **Speaking** and the green outline follow live audio levels. Multiple tiles can light up. Background noise can trigger the indicator and silence gives no information about another user's mute switch.
+4. Continue sending messages and attachments or switch pages. Outside the call's group, use **Return to call**, mute or leave from the compact controls. **Leave call** stops capture and playback immediately. The call continues until the last participant departs. Signing out, losing access or closing the owner tab also releases local media.
+
+![Incoming group call on the Friends page, showing the group and verified caller](images/voice-incoming.png)
+
+![Three participants speaking in the mint-green panel above the message thread](images/voice-active.png)
+
+These captures use synthetic accounts and generated microphone tones on a local HTTPS stack.
+
+## Browser and sound settings
+
+Use a secure origin with working WebRTC, Web Audio, Web Locks and microphone access. The automated media runs use desktop Chromium on Linux. Other browser engines, mobile background behavior, physical hardware and public network paths require separate validation. A suspended or closed tab cannot deliver reliable calls. These are in-app notifications with no offline push service.
+
+The owner tab synthesizes a short two-note pattern every 3.4 seconds while one or more notifications are pending. If autoplay is restricted, the card remains available. Select **Enable call sounds** to resume the chime or **Enable audio** for blocked playback in a call. Check browser site permissions and system audio settings. Receiving a notification never requests capture. Only **Call**, **Start another call**, **Accept** and **Join call** initiate microphone access.
+
+To avoid direct address disclosure, enable **Settings → Manage devices → Relay only** before starting or joining. The device preference is stored locally. Temporary ICE credentials stay in memory. Relay-only mode requires a working TURN path and stays in effect during retries. The relay can see network metadata. Direct connections can reveal IP addresses to other participants.
 
 ## Identity and session
 
 1. Use the existing `__Host-chat-session` cookie with the normal signup or sign-in, root approval, device enrollment, and group membership flows. Browser fetches use same-origin credentials. Every POST requires the matching `Origin` and `X-Chat-CSRF: 1`. The browser supplies Origin and the HttpOnly cookie. No bearer token, account ID or device secret is accepted in place of the browser session.
-2. Obtain local `account_id` and `device_id` from `GET /api/browser/session`. Wait for enrollment, approval and actual admission to the group's current encryption roster. Use `GET /api/groups/{group_id}/roster` and locally verified group state. Equal-member groups require the account and its device leaf. Legacy groups use the current device roster.
+2. Obtain local `account_id` and `device_id` from `GET /api/browser/session`. Wait for enrollment, approval and actual admission to the group's current encryption roster. Use `GET /api/groups/{group_id}/roster?voice=true` and locally verified group state. Equal-member groups require the account and its device leaf. Legacy groups use the current device roster.
 3. Render `username` for a person. Track device connections separately by `(call_id, device_id, generation)` even when a deployment enables multiple devices on one account. A device ID is the protocol user ID, including the `browser-` prefix. A generation is a random participation UUID. A socket ID is private to the server.
 4. Require an independently trusted mapping from device IDs to signing keys and current group leaves. Use the group's verified membership material and the existing pinned identities. Validate account mappings against the trusted roster. Treat names as labels. A fresh directory or call response supplied by the signaling server alone cannot establish trust. If keys change unexpectedly, stop and resolve the trust failure before negotiating.
+
+`GroupChat` exposes the public signing keys from each locally applied Welcome and Commit chain. It checks the group ID, leaf indexes and its own enrolled key. `voiceTrust.ts` intersects those leaves with approved browser devices on the current group roster. The opt-in roster adds `signing_public_key_b64` and an account binding for eligible devices, including legacy members. A newer server roster can remove access immediately. New members must first appear in verified local state. Account labels and initial identity enrollment still depend on the application's existing trust model.
 
 ## HTTP contract
 
@@ -16,14 +39,16 @@ All paths below start with `/api`. Percent-encode path components. All POSTs hav
 | Request | Success and client action |
 | --- | --- |
 | `POST /groups/{group_id}/calls?slot=1` | 200 `CallView` with the caller already participating. The one-based slot defaults to 1. An identical start while the same creator device and session participate returns that call. |
-| `GET /groups/{group_id}/calls/active` | 200 `{calls: CallView[], call_limit: number}` ordered by slot. An empty array means idle. Use this at startup, on resync and after conflicts. |
+| `GET /groups/{group_id}/calls/active` | 200 `{calls: CallView[], call_limit: number, limits: VoiceLimits}` ordered by slot. An empty array means idle. Use this at startup, on resync and after conflicts. |
 | `POST /calls/{call_id}/join` | 200 `VoicePeer`. An existing participation in this session returns the current generation. A fresh join clears dismissal. |
 | `POST /calls/{call_id}/decline` | 204. Suppress the notification for this device. This does not remove an active participant or prevent joining later. |
 | `POST /calls/{call_id}/leave?generation={uuid}` | 204. Supply the most recently bound generation. A retry after departure or for an obsolete generation is harmless. |
 | `GET /calls/{call_id}/participants` | 200 `VoicePeer[]` with current leases, including recovering peers. Authorized group devices may read this before joining. |
 | `POST /calls/{call_id}/turn-credentials?relay_only=false` | 200 `TurnCredentials` for the participating device and session. Call again to renew. A value of `true` returns only TURN URLs and relay policy. |
 
-`CallView` embeds the requesting session's `VoicePeer` as `participation`, or `null` if this session is outside the call. The following illustrative response shows a newly reserved place.
+`VoiceLimits` reports `reconnect_seconds`, `actions_per_minute`, `signals_per_minute`, `signal_bytes_per_minute`, `frame_bytes`, `sdp_bytes`, `candidate_bytes` and `queue_size`. See the [configured bounds](voice.md#settings). The server enforces account and device admission atomically, including races with other sessions.
+
+`CallView` embeds the requesting session's `VoicePeer` as `participation`, or `null` if this session is outside the call. The optional `creator_device_id` comes from the stored call. The browser displays a caller name only when it can resolve that ID against its verified group roster. Otherwise it displays the group alone. Neither a socket notice nor participant ordering supplies a caller name. The following illustrative response shows a newly reserved place.
 
 ```json
 {
@@ -31,6 +56,7 @@ All paths below start with `/api`. Percent-encode path components. All POSTs hav
   "group_id": "lounge",
   "slot": 1,
   "created_at": "2026-12-16T14:00:00Z",
+  "creator_device_id": "browser-00000000000000000000000000000001",
   "status": "active",
   "participant_count": 1,
   "participant_limit": 20,
@@ -137,7 +163,7 @@ Send one audio section with WebRTC DTLS-SRTP, ICE credentials and a valid SHA-25
 - On receive, validate shape and limits, derive an **expected** context from the current call, the local bound identity and the locally trusted remote roster entry. Check this is an incoming message addressed to this exact generation. Use `verifyVoiceSignal(signal, signatureBytes, trustedIdentity, expected, lastSequence, nowSeconds)`. The trusted credential is the UTF-8 device ID and the signing key is the pinned Ed25519 public key. Never copy the packet's claimed identity into the trust store. The API compares the sender to its authenticated socket, checks both current leases, re-derives the context and verifies the signature too.
 - Serialize receive processing for each remote generation. Initialize its high-water mark to zero, advance only after verification, reject lower or equal sequence numbers, and retain the mark through all renegotiations. Recheck generation after every asynchronous operation. Apply a verified frame only to its intended peer and negotiation. Drop invalid, stale or ambiguous data. Never pass unverified data to `setRemoteDescription` or `addIceCandidate`. A malicious signaling intermediary can delay or suppress traffic. Forged identity bindings or malicious JavaScript delivered by the origin defeat this protection if the client accepts them.
 
-Python equivalents are `ClientSecurity.sign_voice_signal`, `voice_connection_id`, `voice_signing_bytes` and `verify_voice_signal(..., last_sequence=..., now=...)`. The shared libraries authenticate payloads. The endpoint and future browser must also enforce WebRTC semantics and resource bounds.
+Python equivalents are `ClientSecurity.sign_voice_signal`, `voice_connection_id`, `voice_signing_bytes` and `verify_voice_signal(..., last_sequence=..., now=...)`. The shared libraries authenticate payloads. The endpoint and browser additionally enforce WebRTC semantics and resource bounds.
 
 ### Perfect negotiation
 
@@ -177,3 +203,36 @@ An illustrative credential response uses placeholders for the private values.
 - On leave, stop capture and close peers immediately. Send `leave` with the latest generation and retry only for that generation. On peer removal, close its connection and discard candidates, queued tasks, replay marks, timers and media elements for that generation. On local departure, revocation, group loss, sign-out or call end, also stop local tracks, cancel renewals and retries, remove listeners and clear credentials. Keep the shared browser live connection for ordinary application use where still authorized.
 
 The application server cannot forcibly terminate an already established direct or relayed audio path. Enforcing departure and revocation on every authorized endpoint is a required part of the browser implementation.
+
+## Implementation and resource bounds
+
+The [voice modules](../BrowserClient/src/voice/) belong to the signed-in workspace. Navigation replaces presentation components and keeps the service alive. Reloading, closing the tab and signing out tear it down. The browser never automatically turns on a microphone after a reload.
+
+| Area | Behavior |
+| --- | --- |
+| Ownership and live updates | `useVoiceCalls` holds a device-scoped Web Lock. The owner opts into `voice.v1` after checking approval. Waiting tabs use ordinary live updates and can take ownership when the lock is released. The shared live connection has a 40-second watchdog, jittered exponential reconnect delays starting at 250 ms and a 5-second base cap. Repeated voice handshake failures allow regular chat to resume during a one-minute cooldown. |
+| Discovery | `VoiceDirectory` reads active slots at startup and after reconnect. Notices trigger coalesced reads. Heartbeats recheck the current call, selected group, known active calls and a rotating background group. Three groups may refresh at once. Background reads reserve budget for user actions. The browser keeps one entry per active slot and displays at most eight pending cards at a time. Dismissals for ended calls are discarded. Authorization failure hides a card immediately. Two consecutive transient read failures suspend ringing until the next verified snapshot. |
+| Joining and leaving | `VoiceCallService` serializes user intent through permission and admission. A late microphone grant is stopped. A late successful join is released by generation. After an ambiguous network failure the client checks for a matching unbound lease. Unreachable leases expire through server cleanup. `VoiceSession` binds the socket, verifies the snapshot, owns one microphone track and shares one temporary ICE configuration across all peers. |
+| Negotiation | `VoiceSignaling` allocates a single sequence stream per binding. `VoicePeerConnection` serializes native changes, keeps 32 retired negotiation IDs and uses at most three automatic recovery attempts per failure before offering **Retry audio**. Generation changes replace the peer and invalidate old work. Credential refresh uses bounded retries within the remaining lifetime. |
+| Queues | Synchronization and peer work queues each allow at most 64 items or the smaller configured queue limit, 512 KiB and 10 seconds. A negotiation bounds each pending ICE direction to 64 candidates, 128 KiB and 10 seconds. The socket checks buffered bytes and sends since the last drain, with a 10-second backlog watchdog. No historical audio buffers, SDP logs or candidate logs are kept. |
+| Playback and activity | Each remote track has its own audio element. A connected indication requires a connected peer, an unmuted live receiving track and playing audio. The local participant counts when its capture and participation are ready. A shared Web Audio context measures 2,048-sample windows every 40 ms. Defaults are a normalized RMS threshold of 0.018, 55 ms attack and 330 ms release. Only state changes reach React. The sample array is reused and cleared. Activity stays local. |
+
+The device releases its tracks, players, Web Audio nodes, peer connections, pending queues and timers on teardown. Muting intentionally keeps the microphone track open. The separate ringtone context exists only while calls are pending. Neither audio nor speaking indicators are sent over the application socket. Message attachments keep their existing encrypted storage path.
+
+## Automated checks
+
+Install the [test prerequisites](../README.md#run-tests-from-a-clean-checkout). Run these commands from the repository root.
+
+```sh
+python run_all_tests.py
+python -m BrowserClient.tests.serve_voice
+npm --prefix BrowserClient test -- tests/voice.test.ts
+```
+
+The first command includes both voice suites and the server, relay, migration, authentication, messaging, compiler and interoperability checks. Use the other commands to isolate the HTTPS suite or the browser-level checks. To focus on relay-only calls, run `python -m BrowserClient.tests.serve_voice --grep "relay only|invalid TURN"`.
+
+- [HTTPS scenarios](../BrowserClient/tests/voice.integration.ts) use independent Chromium contexts, a generated microphone tone, the production frontend bundle, Caddy, FastAPI, a migrated PostgreSQL database and coturn. They check RTP packets in both directions, decoded audio energy, simultaneous speakers, selected relay pairs, credential renewal, colliding offers, authorization changes and cleanup. Tests inject permission, autoplay and network failures. Only attachment object storage uses the in-memory test fixture. Use `python run_all_tests.py --with-media-server` for the separately configured live development Garage checks.
+- [Browser-level checks](../BrowserClient/tests/voice.test.ts) exercise the real signature verifier and native WebRTC boundary with invalid or replayed frames, identity changes, queue limits and React Strict Mode. Layout fixtures render 20 and 64 synthetic participants from 320 to 1440 pixels wide.
+- The isolated stack generates temporary credentials, random loopback ports, a private CA and an audio file. Its cleanup removes test volumes and containers after success or failure. Tracing is disabled for voice sessions. Successful runs save synthetic incoming and active screenshots under `BrowserClient/test-results/voice/` until Playwright next clears its output directory.
+
+Live validation covers a three-browser mesh and a separate two-browser relay-only path on one host. A list of 64 tiles exercises layout only. Production network reachability, sustained simultaneous calls at the configured maximum and performance on mobile devices remain deployment-specific. See [mesh cost and relay sizing](voice.md#data-paths).

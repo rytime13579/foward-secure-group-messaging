@@ -16,6 +16,8 @@ A password account can own multiple browser devices. Enrollment requires an Ed25
 
 Use browser sessions and approved encryption-roster devices for the [voice HTTP and WebSocket API](../docs/voice-frontend.md). The opt-in `voice.v1` subprotocol shares `/api/browser/live` with existing sync hints. See [voice operations](../docs/voice.md) for the call lifecycle, multi-worker cleanup, signed WebRTC signaling, relay configuration, limits, test commands and isolated reset verification.
 
+The React client reads active slots and public signaling limits, resolves the optional creator device against the group roster and binds the current participation generation. `GET /api/groups/{group_id}/roster?voice=true` requires an authorized browser and adds approved device account and signing key bindings. The browser compares these with locally verified group leaves before exchanging audio. Ordinary roster requests keep their previous shape. Run `python -m BrowserClient.tests.serve_voice` from the repository root to exercise the browser, API, PostgreSQL, HTTPS proxy and coturn together.
+
 ## People API
 
 The People routes use the browser session cookie. Writes require the configured browser origin and `X-Chat-CSRF: 1`. Account IDs below are UUIDs from `browser_accounts`. Enrollment and the protocol directory at `GET /api/users` use device identities.

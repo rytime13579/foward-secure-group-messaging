@@ -1,6 +1,6 @@
 # BrowserClient
 
-The browser client supports password accounts, device enrollment, and encrypted group chat. It keeps signing keys, private group state, pending sends, and personal message history in IndexedDB. The chat service uses the public SecurityTS API.
+The browser client supports password accounts, device enrollment, encrypted group chat and group voice calls. It keeps signing keys, private group state, pending sends, and personal message history in IndexedDB. Chat and voice signaling use the public SecurityTS API.
 
 ## Run the browser client
 
@@ -30,6 +30,16 @@ Search for a username in **Discover users** and choose **Send request**. The rec
 
 Use **Invite to group** on a friend to choose an eligible equal-member group. The **Inbox** shows incoming friend requests and group invitations, plus the status of sent items. After a friend accepts an invitation, the inviting device selects **Enroll device** from the sent invitation. Enrollment delivers the Welcome to the browser that accepted. The People view refreshes on authenticated live updates and reconnect. Legacy groups still accept device IDs through the group form. See the [People API contract](../Server/README.md#people-api).
 
+## Voice calls
+
+Start the [voice-enabled HTTPS stack](../README.md#group-voice-calls). Open the group on an approved device that has applied its Welcome. **Call** starts a call and **Join call** enters an existing one. When multiple slots are enabled, choose a numbered call or **Start another call**. Allow microphone access when prompted. Only the tab that owns voice for this device can capture or answer.
+
+An incoming card follows you through groups, Friends, Inbox and Settings. Choose **Accept** to join and open the group. **Decline** stops this invitation on your device and leaves the call available to join later. Use **Enable call sounds** if the browser blocks the synthesized chime, or **Enable audio** if it blocks playback in a call. A notification never turns on the microphone.
+
+**Mute** silences your outgoing track. **Unmute** restores it. **Speaking** reflects observed audio, and multiple callers can speak at once. The compact controls let you return, mute or leave from other pages. Navigating within the app keeps the microphone active. **Leave call**, signing out or closing the tab stops it. The last departure ends the call.
+
+Use **Settings → Manage devices → Relay only** before joining to avoid exposing your address directly to other participants. This preference is saved per device. Calls in this mode require a working relay. The default allows direct ICE and TURN fallback. See [browser support, screenshots, protocol and testing](../docs/voice-frontend.md) and [relay configuration](../docs/voice.md).
+
 ## Group delivery
 
 On reconnect, the browser drains each missed epoch before applying its closing Commit. It saves the updated ratchets and history before acknowledging the transition. A closed batch remains available until every eligible device has acknowledged it or been explicitly revoked. Signing out, closing the browser, and session expiration preserve that obligation. The browser keeps its personal history in IndexedDB after the server prunes the batch.
@@ -53,6 +63,8 @@ npm test
 ```
 
 On systems that already have Chromium or Edge installed, set `BROWSER_CLIENT_CHROMIUM_PATH` to its executable path to use it for the test run. `npm test` builds the production bundle and serves it on a dynamically assigned loopback port for the Playwright smoke tests. Run `python run_all_tests.py` from the repository root for all Python, PostgreSQL, TypeScript, browser, and interoperability checks. The runner also starts the production HTTPS Compose stack with a disposable PostgreSQL database to test browser authentication, live delivery, offline catch-up, retention, and history recovery.
+
+The browser tests include voice authentication, media profile validation, queue limits and responsive layouts. Run `python -m BrowserClient.tests.serve_voice` from the repository root for the separate HTTPS tests with real WebRTC audio, multi-party calls and relay-only ICE. No microphone hardware or production credentials are needed.
 
 See the [desktop recovery guide](CUTOVER.md) for accessing data saved by the old desktop app.
 

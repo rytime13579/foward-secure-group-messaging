@@ -30,11 +30,15 @@ For a public site, set `BROWSER_SITE` to its DNS hostname, `BROWSER_BIND_ADDRESS
 
 For existing desktop data, see the [recovery instructions](BrowserClient/CUTOVER.md).
 
-## Group voice backend
+## Group voice calls
 
-FastAPI provides hostless call management, temporary ICE credentials and signed peer signaling on the authenticated live socket. Browser audio will use a WebRTC mesh with a self-hosted coturn fallback. This revision supplies the backend and shared security helpers only.
+BrowserClient supports group audio while you chat and navigate the workspace. FastAPI coordinates membership and device-signed signaling on the existing authenticated live socket. WebRTC carries encrypted audio directly between participating devices or through the self-hosted coturn relay.
 
-For a local relay, add `COMPOSE_PROFILES=voice` and a separate random 64-hex-character `TURN_SHARED_SECRET` to the untracked `.env` before starting Compose. Follow the [voice deployment, security and reset guide](docs/voice.md) for local settings, production NAT, TLS, ports and limits. The [frontend integration contract](docs/voice-frontend.md) covers all endpoints and events.
+1. Follow the [HTTPS setup](#start-the-https-stack). In the untracked `.env` set `COMPOSE_PROFILES=voice` and set `TURN_SHARED_SECRET` to a new, independent value from `python -c "import secrets; print(secrets.token_hex(32))"`. Run `docker compose --profile voice config --quiet` and `docker compose up --build -d --wait`. The browser requests temporary TURN credentials even when a direct path is available.
+2. Open [https://localhost:8443](https://localhost:8443) in two separate browser profiles. Use two accounts, become friends, invite the second account to a group and accept the invitation in **Inbox**. Wait for both devices to show the group's epoch.
+3. Choose **Call** beside **Sync chat** and allow microphone access. On the other browser, choose **Accept**, or **Decline** and use **Join call** later. **Mute**, **Unmute** and **Leave call** are available during a call. Other participants can stay when the caller leaves.
+
+Direct connections can disclose your IP address to other participants. Choose **Settings → Manage devices → Relay only** before joining to require TURN. Read the [browser guide and screenshots](docs/voice-frontend.md), [deployment and troubleshooting guide](docs/voice.md) and [resource limits](docs/voice.md#settings) before using the service outside loopback.
 
 ## Run tests from a clean checkout
 
@@ -52,7 +56,7 @@ Playwright also needs Chromium's system libraries. On supported Linux distributi
 
 The runner starts disposable Compose projects for PostgreSQL-backed API tests and for the production HTTPS browser flows. Only the direct API test database gets a dynamically assigned loopback port. The browser tests exercise the same built app, TLS, proxy, and PostgreSQL configuration as the startup path. The root command also runs the Playwright production build smoke tests, SecurityPY, SecurityTS, Python interoperability, and all compiler checks.
 
-The default runner also checks the voice-enabled Compose configuration, signed signaling across workers, pre-voice database upgrades, real coturn allocations and a disposable reset over HTTPS. It creates its own relay secret and certificates. No local relay configuration is needed for these tests.
+The default runner also checks the voice-enabled Compose configuration, signed signaling across workers, pre-voice database upgrades, real coturn allocations and a disposable reset over HTTPS. Run `python -m BrowserClient.tests.serve_voice` to isolate the real browser audio checks. They use synthetic microphone input, independent Chromium contexts, temporary HTTPS certificates, PostgreSQL and coturn. The runner generates its own credentials and removes the test stack.
 
 See the [Server guide](Server/README.md), [Python Security API](SecurityPY/README.md), and [TypeScript Security API](SecurityTS/README.md).
 The [security module parity matrix](docs/security-module-parity.md) maps the shared protocols and records the platform-specific differences.
