@@ -23,6 +23,7 @@ class CallView(BaseModel):
     group_id: str
     slot: int
     created_at: datetime
+    creator_device_id: str | None = None
     status: Literal["active"] = "active"
     participant_count: int
     participant_limit: int
@@ -30,9 +31,23 @@ class CallView(BaseModel):
     participation: VoicePeer | None
 
 
+class VoiceLimits(BaseModel):
+    """Public client budgets. Keep private relay and worker settings out of responses."""
+
+    reconnect_seconds: int
+    actions_per_minute: int
+    signals_per_minute: int
+    signal_bytes_per_minute: int
+    frame_bytes: int
+    sdp_bytes: int
+    candidate_bytes: int
+    queue_size: int
+
+
 class ActiveCalls(BaseModel):
     calls: list[CallView]
     call_limit: int
+    limits: VoiceLimits
 
 
 class CallNotice(BaseModel):

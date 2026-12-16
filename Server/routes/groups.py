@@ -95,9 +95,12 @@ def register(
 @router.get("/{group_id}/roster", response_model_exclude_unset=True, summary="Read the current group's device roster",
             responses={403: {"description": "Current group membership is required"},
                        404: {"description": "Unknown group"}})
-def roster(group_id: GroupId, caller: Caller, db: Database, response: Response) -> GroupRoster:
+def roster(group_id: GroupId, caller: Caller, db: Database, response: Response, voice: bool = False) -> GroupRoster:
+    """Opt into current eligible browser identities to compare with locally verified signing leaves."""
+    if voice and not caller.is_browser:
+        raise HTTPException(403, "An approved browser is required")
     with group_errors():
-        result = groups.current_roster(db, group_id, caller.user_id)
+        result = groups.current_roster(db, group_id, caller.user_id, voice=voice)
     response.headers["Cache-Control"] = "no-store"
     return result
 

@@ -19,7 +19,8 @@ from Server.models import (
     VoiceParticipant, VoiceRequestWindow,
 )
 from Server.models.api_credential import digest_api_token
-from Server.schemas.voice import VoicePeer
+from Server.schemas.group_roster import GroupRoster
+from Server.schemas.voice import ActiveCalls, VoicePeer
 from Server.services import group_access, voice_maintenance
 from Server.services.groups import store_epoch
 
@@ -58,6 +59,7 @@ def test_hostless_lifecycle_and_idempotency(room: Room, engine: Engine) -> None:
     assert b.leave(c, call, original).status_code == 204
     assert a.leave(c, call, call.participation).status_code == 204
     assert b.active(c)[0].participant_count == 1
+    assert room.carol.active(c)[0].creator_device_id == a.device_id
     for _ in range(2):
         assert b.leave(c, call, returned).status_code == 204
     assert b.active(c) == []
@@ -68,6 +70,21 @@ def test_hostless_lifecycle_and_idempotency(room: Room, engine: Engine) -> None:
         assert db.scalar(select(VoiceParticipant)) is None
         assert db.scalar(select(VoiceDismissal)) is None
     assert b.start(c).call_id != call.call_id
+
+
+def test_client_limits_and_eligible_roster_bindings(room: Room, monkeypatch: pytest.MonkeyPatch) -> None:
+    limits(monkeypatch, reconnect_seconds=16, frame_bytes=8192, max_calls_per_group=3)
+    c, a, b = room.client, room.alice, room.bob
+    active = ActiveCalls.model_validate_json(c.get(GROUP + "/active", headers=a.headers).content)
+    assert active.call_limit == 3
+    assert active.limits.frame_bytes == 8192 and active.limits.reconnect_seconds == 16
+    path = "/api/groups/lounge/roster"
+    assert "signing_public_key_b64" not in c.get(path, headers=b.headers).text
+    for device in (room.outsider, room.unapproved, room.pending):
+        assert c.get(path + "?voice=true", headers=device.headers).status_code == 403
+    roster = GroupRoster.model_validate_json(c.get(path + "?voice=true", headers=b.headers).content)
+    keys = {m.device_id: (m.account_id, m.signing_public_key_b64) for m in roster.members if m.signing_public_key_b64}
+    assert keys == {d.device_id: (d.account_id, d.security.signing_public_key) for d in (a, b, room.carol, room.sibling)}
 
 
 def test_session_approval_membership_roster_and_request_guards(room: Room, engine: Engine) -> None:
@@ -106,6 +123,8 @@ def test_legacy_device_roster_and_session_ownership(room: Room, engine: Engine) 
         db.flush()
         store_epoch(db, "legacy", 0, [a.device_id, b.device_id, room.unapproved.device_id])
     path = "/api/groups/legacy/calls"
+    roster = GroupRoster.model_validate_json(c.get("/api/groups/legacy/roster?voice=true", headers=a.headers).content)
+    assert {m.account_id for m in roster.members if m.signing_public_key_b64} == {a.account_id, b.account_id}
     call = a.start(c, path)
     assert call.participation
     assert alternative.active(c, path)[0].participation is None

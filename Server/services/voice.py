@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from ..core.config import get_voice_settings
 from ..models import BrowserAccount, BrowserDevice, ChatGroup, VoiceCall, VoiceDismissal, VoiceParticipant
-from ..schemas.voice import ActiveCalls, CallView, PeerNotice, VoicePeer
+from ..schemas.voice import ActiveCalls, CallView, PeerNotice, VoiceLimits, VoicePeer
 from . import browser_auth, voice_access
 from .delivery_retention import lock_revocation
 from .voice_access import utc
@@ -125,6 +125,7 @@ def view(db: Session, caller: Caller, call: VoiceCall) -> CallView:
     current = own_participant(db, caller, call)
     return CallView(
         call_id=call.call_id, group_id=call.group_id, slot=call.slot, created_at=utc(call.created_at),
+        creator_device_id=call.creator_device_id,
         participant_count=_count(db, call), participant_limit=get_voice_settings().max_participants,
         dismissed=db.get(VoiceDismissal, (call.call_id, caller.device_id)) is not None,
         participation=peer(current, caller.username, caller.device_id in _connected_devices(db, caller)) if current else None,
@@ -135,8 +136,9 @@ def active(db: Session, caller: Caller) -> ActiveCalls:
     calls = db.scalars(select(VoiceCall).where(
         VoiceCall.group_id == caller.group_id, VoiceCall.ended_at.is_(None),
     ).order_by(VoiceCall.slot))
-    return ActiveCalls(calls=[view(db, caller, call) for call in calls],
-                       call_limit=get_voice_settings().max_calls_per_group)
+    settings = get_voice_settings()
+    return ActiveCalls(calls=[view(db, caller, call) for call in calls], call_limit=settings.max_calls_per_group,
+                       limits=VoiceLimits.model_validate(settings, from_attributes=True))
 
 
 def start(db: Session, caller: Caller, slot: int) -> CallView:

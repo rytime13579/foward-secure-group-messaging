@@ -17,7 +17,7 @@ from ..schemas.group_registration import GroupRegistration, GroupResponse
 from ..schemas.group_roster import GroupRoster, GroupRosterAccount, GroupRosterMember, GroupSenderIdentity
 from ..schemas.membership_delivery import MembershipPublication
 from ..schemas.rotation_turn import RotationTurn
-from . import browser_presence, epoch_rotation, group_access, voice_cleanup
+from . import browser_presence, epoch_rotation, group_access, voice_access, voice_cleanup
 from .browser_auth import now
 from .delivery_retention import lock_revocation, revoked_members
 from .live_updates import account_topic, notify, notify_devices, notify_group
@@ -107,7 +107,7 @@ def may_complete_invitation(db: Session, group: ChatGroup, invitation: GroupInvi
     )
 
 
-def current_roster(db: Session, group_id: str, caller: str) -> GroupRoster:
+def current_roster(db: Session, group_id: str, caller: str, *, voice: bool = False) -> GroupRoster:
     with db.begin():
         lock_revocation(db)
         group = db.get(ChatGroup, group_id, with_for_update={"read": True})
@@ -125,13 +125,23 @@ def current_roster(db: Session, group_id: str, caller: str) -> GroupRoster:
             .where(EpochMember.group_id == group_id, EpochMember.epoch == epoch)
             .order_by(EpochMember.user_id)
         ).tuples()
-        members = [
-            GroupRosterMember(
-                device_id=device_id, username=username, online=device_id in online,
-                **({"account_id": account_id} if group.policy == "equal-member" else {}),
-            )
-            for device_id, username, account_id in rows
-        ]
+        members: list[GroupRosterMember] = []
+        for device_id, username, account_id in rows:
+            member = GroupRosterMember(device_id=device_id, username=username, online=device_id in online)
+            if group.policy == "equal-member":
+                member.account_id = account_id
+            members.append(member)
+        if voice:
+            # Legacy rosters normally omit account IDs. Include the binding only for
+            # voice-eligible browsers and only when requested by another such device.
+            eligible = {d.device_id: d for d in db.scalars(voice_access.members(group_id))}
+            if caller not in eligible:
+                raise Forbidden("An approved current group device is required")
+            for member in members:
+                device = eligible.get(member.device_id)
+                if device is not None:
+                    member.account_id = device.account_id
+                    member.signing_public_key_b64 = device.signing_public_key
         if group.policy != "equal-member":
             return GroupRoster(epoch=epoch, members=members)
         online_accounts = {member.account_id for member in members if member.online}
