@@ -23,6 +23,7 @@ from .models.key_models.protocols.commit import SignedCommit
 from .models.key_models.protocols.proposal import Proposal, UpdatePath, UpdatePathNode
 from .models.key_models.protocols.welcome import Welcome, WelcomeContext
 from .server import ServerSecurity
+from .voice import VoiceContext, VoiceSignal, verify_voice_signal, voice_connection_id, voice_signing_bytes
 
 __all__ = [
     "ATTACHMENT_FORMAT_VERSION",
@@ -66,6 +67,11 @@ __all__ = [
     "TrustedIdentity",
     "UpdatePath",
     "UpdatePathNode",
+    "VoiceContext",
+    "VoiceSignal",
+    "verify_voice_signal",
+    "voice_connection_id",
+    "voice_signing_bytes",
     "Welcome",
     "WelcomeContext",
     "decode_epoch_zero",

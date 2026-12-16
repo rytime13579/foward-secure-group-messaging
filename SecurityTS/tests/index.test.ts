@@ -10,5 +10,6 @@ test("loads the package entry point", async () => {
     "ServerSecurity", "TreeNode", "decodeCommit", "decodeEpochZero", "decodeWelcome", "decryptAttachmentBlob",
     "decryptAttachmentChunk", "decryptAttachmentParts", "encodeCommit", "encodeEpochZero", "encodeWelcome",
     "encryptAttachmentBlob", "encryptAttachmentChunks", "parseAttachmentDescriptor",
+    "verifyVoiceSignal", "voiceConnectionId", "voiceSigningBytes",
   ]);
 });

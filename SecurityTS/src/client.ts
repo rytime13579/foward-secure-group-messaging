@@ -1,6 +1,8 @@
 import { equalBytes, utf8 } from "./internal/bytes.ts";
 import type { Bytes } from "./internal/bytes.ts";
-import { ed25519PublicKey } from "./internal/crypto.ts";
+import { voiceSigningBytes } from "./voice.ts";
+import type { VoiceSignal } from "./voice.ts";
+import { ed25519PublicKey, signEd25519 } from "./internal/crypto.ts";
 import { GroupService } from "./internal/groupServices/groupService.ts";
 import { WelcomeService } from "./internal/groupServices/groupServiceHelpers/welcomeService.ts";
 import type { WelcomeContext } from "./internal/groupServices/groupServiceHelpers/welcomeService.ts";
@@ -117,6 +119,11 @@ export class ClientSecurity {
 
   #user(): User {
     return new User(this.#userId, this.#displayName, this.#signingSeed);
+  }
+
+  signVoiceSignal(signal: VoiceSignal): Bytes {
+    if (signal.context.sender_device_id !== this.#userId) throw new Error("Cannot sign for a different device");
+    return signEd25519(this.#signingSeed, voiceSigningBytes(signal));
   }
 
   generateKeyPackages(count = 1): GeneratedKeyPackage[] {

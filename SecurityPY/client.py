@@ -16,6 +16,7 @@ from .models.key_models.protocols.application_message import ApplicationMessage
 from .models.key_models.protocols.commit import SignedCommit
 from .models.key_models.protocols.welcome import Welcome, WelcomeContext
 from .models._user import _User
+from .voice import VoiceSignal, voice_signing_bytes
 from ._services.group_services.group_service import _GroupService
 from ._services.group_services.group_service_helpers.welcome_service import _WelcomeService
 from ._services.group_services.key_services.key_package_service import TrustedIdentity, _generate_packages, _verify_package
@@ -96,6 +97,11 @@ class ClientSecurity:
 
     def _user(self) -> _User:
         return _User(self._user_id, self._display_name, self._signing_key)
+
+    def sign_voice_signal(self, signal: VoiceSignal) -> bytes:
+        if signal.context.sender_device_id != self._user_id:
+            raise ValueError("Cannot sign for a different device")
+        return self._signing_key.sign(voice_signing_bytes(signal))
 
     def generate_key_packages(self, count: int = 1) -> list[GeneratedKeyPackage]:
         user = self._user()

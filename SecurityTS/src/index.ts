@@ -28,3 +28,5 @@ export {
 export type {
   AttachmentDescriptor, AttachmentIdentity, AttachmentMetadata, AttachmentType,
 } from "./internal/attachmentServices/attachmentService.ts";
+export { verifyVoiceSignal, voiceConnectionId, voiceSigningBytes } from "./voice.ts";
+export type { VoiceContext, VoiceSignal } from "./voice.ts";
