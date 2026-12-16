@@ -49,6 +49,7 @@ POSTGRES_FALLBACK = "Server tests without PostgreSQL"
 VOICE_COMPOSE = "Compose configuration with voice relay"
 VOICE_TURN = "Isolated coturn protocol and relay tests"
 VOICE_RESET = "Isolated voice reset and restart over HTTPS"
+VOICE_BROWSER = "BrowserClient group audio over HTTPS with PostgreSQL and coturn"
 HTTPS = "BrowserClient integration over HTTPS with PostgreSQL"
 BASEDPYRIGHT = "repository-wide BasedPyright"
 WEB_CHECKS = (
@@ -63,7 +64,7 @@ CHECKS = (
     NPM, PYTHON_DEPS, *NPM_DEPS, CHROMIUM, PLAYWRIGHT, PYTHON_SYNTAX, LOCAL_CA, MEDIA_OFFLINE, MEDIA_LIVE, MEDIA_BROWSER,
     SECURITY_PY, COMPOSE_VERSION, POSTGRES_START,
     POSTGRES_PORT, POSTGRES_CREATE, POSTGRES, POSTGRES_CLEANUP, POSTGRES_FALLBACK,
-    VOICE_COMPOSE, VOICE_TURN, VOICE_RESET, HTTPS,
+    VOICE_COMPOSE, VOICE_TURN, VOICE_RESET, HTTPS, VOICE_BROWSER,
     *(label for label, _, _ in WEB_CHECKS), BASEDPYRIGHT,
 )
 WARNING = re.compile(
@@ -376,7 +377,7 @@ def run_tests(options: Options, report: Report) -> int:
 
     results = [
         check(PYTHON_SYNTAX, (sys.executable, "-m", "compileall", "-q", "Server", "SecurityPY", "SecurityTS/tests",
-                              "run_all_tests.py", "reset_project.py"), env, report),
+                              "BrowserClient/tests", "run_all_tests.py", "reset_project.py"), env, report),
         check(LOCAL_CA, [*PYTEST, "tests/test_get_ca_certificate.py"], env, report),
         check(MEDIA_OFFLINE, [*PYTEST, *MEDIA_OFFLINE_SUITES], env, report),
     ]
@@ -409,6 +410,7 @@ def run_tests(options: Options, report: Report) -> int:
         check(VOICE_TURN, [*PYTEST, "--no-showlocals", "Server/tests/turn_integration.py"], env, report),
         check(VOICE_RESET, [*PYTEST, "--no-showlocals", "Server/tests/reset_integration.py"], env, report),
         check(HTTPS, BROWSER_INTEGRATION_SUITE, env, report),
+        check(VOICE_BROWSER, (sys.executable, "-m", "BrowserClient.tests.serve_voice"), env, report),
         run_web_suites(npm, env, report),
         check(BASEDPYRIGHT, [sys.executable, "-m", "basedpyright", "--pythonpath", sys.executable], env, report),
     ])
