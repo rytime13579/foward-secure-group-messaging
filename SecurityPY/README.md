@@ -5,6 +5,7 @@ Import the supported API from the package root.
 | Purpose | Exports |
 | --- | --- |
 | Client and server operations | `ClientSecurity`, `ServerSecurity` |
+| [Signed WebRTC signaling](../docs/voice-frontend.md#signed-signaling) | `VoiceContext`, `VoiceSignal`, `voice_connection_id`, `voice_signing_bytes`, `ClientSecurity.sign_voice_signal`, `verify_voice_signal` |
 | Identity and key packages | `TrustedIdentity`, `PublicKeyPackage`, `PrivateKeyPackage`, `GeneratedKeyPackage` |
 | Protocol envelopes | `ApplicationMessage`, `SignedCommit`, `Proposal`, `UpdatePath`, `UpdatePathNode`, `Welcome` |
 | Operation results | `AddMemberResult`, `RemoveMemberResult`, `EpochRotationResult`, `StagedCommit`, `EncryptedMessage`, `DecryptedMessage`, `MissingSenderGeneration` |

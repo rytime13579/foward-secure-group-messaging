@@ -12,6 +12,10 @@ Set `SERVER_BROWSER_ORIGIN` to the browser app's exact origin to enable browser 
 
 A password account can own multiple browser devices. Enrollment requires an Ed25519 signature over a session-specific challenge. Each device gets a separate protocol user ID, signing key, key package, and group leaf when admitted. The Alembic migration adds accounts, devices, and sessions while preserving existing desktop users, bearer credentials, roster IDs, and delivery acknowledgements. Revocation blocks API access right away. In a legacy group, the founder removes the revoked leaf to replace the group's epoch secrets. In an equal-member group, any remaining active device can publish the removal.
 
+## Group voice
+
+Use browser sessions and approved encryption-roster devices for the [voice HTTP and WebSocket API](../docs/voice-frontend.md). The opt-in `voice.v1` subprotocol shares `/api/browser/live` with existing sync hints. See [voice operations](../docs/voice.md) for the call lifecycle, multi-worker cleanup, signed WebRTC signaling, relay configuration, limits, test commands and isolated reset verification.
+
 ## People API
 
 The People routes use the browser session cookie. Writes require the configured browser origin and `X-Chat-CSRF: 1`. Account IDs below are UUIDs from `browser_accounts`. Enrollment and the protocol directory at `GET /api/users` use device identities.

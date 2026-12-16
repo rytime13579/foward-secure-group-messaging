@@ -2,6 +2,8 @@
 
 Import the public façades and types from `discord2-security-ts`. The package is private to the repository and exposes a TypeScript entry point. Use a bundler that handles TypeScript source when importing it into a browser application.
 
+The [voice signaling contract](../docs/voice-frontend.md#signed-signaling) uses the exported `VoiceContext` and `VoiceSignal` types, `voiceConnectionId`, `voiceSigningBytes`, `ClientSecurity.signVoiceSignal` and `verifyVoiceSignal`. Verify against a pinned `TrustedIdentity`, the expected peer context and the last accepted sequence for that generation.
+
 ```ts
 import { ClientSecurity, ServerSecurity } from "discord2-security-ts";
 import type { TrustedIdentity } from "discord2-security-ts";

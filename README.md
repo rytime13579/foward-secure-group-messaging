@@ -30,6 +30,12 @@ For a public site, set `BROWSER_SITE` to its DNS hostname, `BROWSER_BIND_ADDRESS
 
 For existing desktop data, see the [recovery instructions](BrowserClient/CUTOVER.md).
 
+## Group voice backend
+
+FastAPI provides hostless call management, temporary ICE credentials and signed peer signaling on the authenticated live socket. Browser audio will use a WebRTC mesh with a self-hosted coturn fallback. This revision supplies the backend and shared security helpers only.
+
+For a local relay, add `COMPOSE_PROFILES=voice` and a separate random 64-hex-character `TURN_SHARED_SECRET` to the untracked `.env` before starting Compose. Follow the [voice deployment, security and reset guide](docs/voice.md) for local settings, production NAT, TLS, ports and limits. The [frontend integration contract](docs/voice-frontend.md) covers all endpoints and events.
+
 ## Run tests from a clean checkout
 
 Use Python 3.12 or newer, Node.js 22.18 or newer, and Docker Compose. Activate a new Python virtual environment from `python -m venv .venv`, then run:
@@ -45,6 +51,8 @@ python run_all_tests.py
 Playwright also needs Chromium's system libraries. On supported Linux distributions, use `npm exec --prefix BrowserClient -- playwright install --with-deps chromium` to install them. You can instead set `BROWSER_CLIENT_CHROMIUM_PATH` to an installed Chromium executable.
 
 The runner starts disposable Compose projects for PostgreSQL-backed API tests and for the production HTTPS browser flows. Only the direct API test database gets a dynamically assigned loopback port. The browser tests exercise the same built app, TLS, proxy, and PostgreSQL configuration as the startup path. The root command also runs the Playwright production build smoke tests, SecurityPY, SecurityTS, Python interoperability, and all compiler checks.
+
+The default runner also checks the voice-enabled Compose configuration, signed signaling across workers, pre-voice database upgrades, real coturn allocations and a disposable reset over HTTPS. It creates its own relay secret and certificates. No local relay configuration is needed for these tests.
 
 See the [Server guide](Server/README.md), [Python Security API](SecurityPY/README.md), and [TypeScript Security API](SecurityTS/README.md).
 The [security module parity matrix](docs/security-module-parity.md) maps the shared protocols and records the platform-specific differences.
