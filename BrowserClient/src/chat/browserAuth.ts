@@ -44,7 +44,8 @@ export interface BrowserDevice {
 export class BrowserAuthError extends Error {
   readonly status: number;
 
-  constructor(status: number, message: string, readonly archiveRejection: string | null = null) {
+  constructor(status: number, message: string, readonly archiveRejection: string | null = null,
+    readonly retryAfter: string | null = null) {
     super(message);
     this.status = status;
   }
@@ -63,7 +64,8 @@ export async function request<T>(path: string, method = "GET", body?: unknown, s
     const error: unknown = await response.json().catch(() => null);
     const detail = error && typeof error === "object" && "detail" in error && typeof error.detail === "string"
       ? error.detail : "Could not reach the chat server.";
-    throw new BrowserAuthError(response.status, detail, response.headers.get("X-Archive-Rejection"));
+    throw new BrowserAuthError(response.status, detail, response.headers.get("X-Archive-Rejection"),
+      response.headers.get("Retry-After"));
   }
   return (response.status === 204 ? undefined : await response.json()) as T;
 }

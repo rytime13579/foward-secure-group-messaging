@@ -1,5 +1,5 @@
 import { EPOCH_MESSAGE_LIMIT, PrivateKeyPackage } from "discord2-security-ts";
-import type { AttachmentDescriptor, ClientSecurity, GroupPolicy, ManagedGroupState, SignedCommit, Welcome } from "discord2-security-ts";
+import type { AttachmentDescriptor, ClientSecurity, GroupPolicy, ManagedGroupState, SignedCommit, VoiceSignal, Welcome } from "discord2-security-ts";
 import { AttachmentClient, parseStagedAttachments } from "./attachmentClient";
 import type { AttachmentTransferOptions, StagedAttachment } from "./attachmentClient";
 import { decodeMessageContent, encodeMessageContent, messageContentPrefix, validateMessageAttachments } from "./messageContent";
@@ -138,13 +138,15 @@ interface DeviceJoinRequest {
 }
 export interface GroupRoster {
   epoch: number;
-  members: { device_id: string; username: string | null; online: boolean; account_id?: string | null }[];
+  members: { device_id: string; username: string | null; online: boolean; account_id?: string | null;
+    signing_public_key_b64?: string }[];
   accounts?: { account_id: string; username: string; online: boolean }[];
 }
 
 export interface ChatView {
   groups: { id: string; name: string; epoch: number | null; members: string[]; canManage: boolean; joinedEpoch?: number;
-    policy: GroupPolicy | undefined; history: History[]; waiting?: "approval" | "joining" }[];
+    policy: GroupPolicy | undefined; history: History[]; waiting?: "approval" | "joining";
+    signingKeys?: ReadonlyMap<string, Uint8Array> }[];
   invitations: Invitation[];
   chatError?: string;
   retryAt?: number;
@@ -240,6 +242,28 @@ export class GroupChat {
   static async open(account: string, deviceId: string | null): Promise<GroupChat> {
     if (!deviceId) throw new Error("Enroll this browser before opening chat.");
     return new GroupChat(deviceId, account, await loadDeviceSecurity(account, deviceId));
+  }
+
+  signVoiceSignal(signal: VoiceSignal) {
+    return this.security.signVoiceSignal(signal);
+  }
+
+  // Export only the public leaves of the locally applied Welcome/Commit chain.
+  // A pending publication, directory lookup or server call roster cannot add a key.
+  private signingKeys(group: Group) {
+    const state = group.state;
+    if (!group.registered || !state || state.groupId !== group.id
+        || group.roster[state.ownLeafIndex] !== this.deviceId
+        || group.roster.length !== state.memberSigningKeys.length) return;
+    const keys = new Map<string, Uint8Array>();
+    for (const [index, device] of group.roster.entries()) {
+      const key = state.memberSigningKeys[index];
+      if (device === null && key === null) continue;
+      if (!device || key?.length !== 32 || keys.has(device)) return;
+      keys.set(device, key.slice());
+    }
+    const own = keys.get(this.deviceId);
+    if (own && base64(own) === base64(this.security.signingPublicKey)) return keys;
   }
 
   async unlockHistory(passphrase: string): Promise<void> {
@@ -844,8 +868,10 @@ export class GroupChat {
       const accountGroup = this.accountGroups?.find(({ group_id }) => group_id === group.id);
       if (group.state?.policy === "equal-member" && group.registered && this.accountGroups
           && accountGroup?.participation !== "enrolled") continue;
+      const signingKeys = this.signingKeys(group);
       groups.push({
         id: group.id, name: group.name, epoch: group.state?.epoch ?? null, members: nonempty(group.roster),
+        ...(signingKeys ? { signingKeys } : {}),
         canManage: this.canManage(group), policy: group.state?.policy,
         ...(group.joinedEpoch !== undefined ? { joinedEpoch: group.joinedEpoch } : {}),
         history: [...group.history].sort((a, b) => (a.index ?? Infinity) - (b.index ?? Infinity)),
