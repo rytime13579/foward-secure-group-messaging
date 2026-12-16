@@ -3,7 +3,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Query, Response
 
-from ..schemas.voice import ActiveCalls, CallView, TurnCredentials, VoicePeer
+from ..schemas.voice import ActiveCalls, CallView, TurnCredentials, VoiceError, VoicePeer
 from ..services import turn, voice
 from .browser_auth import BrowserRoute, Cookie
 from .groups import Database, GroupId
@@ -11,12 +11,14 @@ from .groups import Database, GroupId
 router = APIRouter(
     tags=["Voice"], route_class=BrowserRoute,
     responses={
-        401: {"description": "Invalid or expired browser session"},
-        403: {"description": "Approved device, current membership and same-origin writes required"},
-        404: {"description": "Unknown or inaccessible call"},
-        409: {"description": "Call ended, slot occupied or participation limit reached"},
-        429: {"description": "Voice request budget exhausted"},
-        503: {"description": "Voice service temporarily unavailable"},
+        401: {"model": VoiceError, "description": "Invalid or expired browser session"},
+        403: {"model": VoiceError, "description": "Approved group device and same-origin writes required"},
+        404: {"model": VoiceError, "description": "Unknown or inaccessible call"},
+        409: {"model": VoiceError, "description": "Call ended, slot occupied or participation limit reached"},
+        422: {"model": VoiceError, "description": "Invalid path or query parameter"},
+        429: {"model": VoiceError, "description": "Voice request budget exhausted",
+              "headers": {"Retry-After": {"description": "Seconds until retry", "schema": {"type": "integer"}}}},
+        503: {"model": VoiceError, "description": "Voice service temporarily unavailable"},
     },
 )
 

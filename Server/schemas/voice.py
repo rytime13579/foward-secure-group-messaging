@@ -5,6 +5,10 @@ from uuid import UUID
 from pydantic import BaseModel, Field
 
 
+class VoiceError(BaseModel):
+    detail: str
+
+
 class VoicePeer(BaseModel):
     account_id: UUID
     username: str

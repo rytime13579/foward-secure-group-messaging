@@ -5,15 +5,22 @@ from fastapi.testclient import TestClient
 from Server.main import app
 
 
-class Parameter(TypedDict):
-    name: str
+Parameter = TypedDict("Parameter", {"name": str, "in": str, "required": bool, "schema": dict[str, object]})
+
+
+class MediaType(TypedDict):
     schema: dict[str, object]
+
+
+class ResponseSpec(TypedDict, total=False):
+    headers: dict[str, object]
+    content: dict[str, MediaType]
 
 
 class Operation(TypedDict):
     tags: list[str]
     security: list[dict[str, list[str]]]
-    responses: dict[str, object]
+    responses: dict[str, ResponseSpec]
     parameters: list[Parameter]
 
 
@@ -165,9 +172,27 @@ def test_swagger_and_openapi_contract() -> None:
         assert op["tags"] == ["Voice"]
         assert op["security"] == [{"APIKeyCookie": []}]
         assert {success, "401", "403", "404", "409", "422", "429", "503"} <= op["responses"].keys()
+        assert "requestBody" not in op
+        response_models = op["responses"]
+        assert "Retry-After" in response_models["429"].get("headers", {})
+        for error in ("401", "403", "404", "409", "422", "429", "503"):
+            assert response_models[error].get("content", {})["application/json"]["schema"] == {
+                "$ref": "#/components/schemas/VoiceError",
+            }
         if model_name:
-            assert schema.json()["paths"][path][method]["responses"][success]["content"][
+            assert response_models[success].get("content", {})[
                 "application/json"]["schema"]["$ref"] == "#/components/schemas/" + model_name
+        elif success == "204":
+            assert "content" not in response_models[success]
+        else:
+            array = response_models[success].get("content", {})["application/json"]["schema"]
+            assert array["type"] == "array" and array["items"] == {"$ref": "#/components/schemas/VoicePeer"}
+    generation = next(p for p in paths[call + "/leave"]["post"]["parameters"] if p["name"] == "generation")
+    assert generation["required"] and generation["schema"]["format"] == "uuid" and generation["in"] == "query"
+    assert any(p["name"] == "relay_only" and p["schema"]["default"] is False
+               for p in paths[call + "/turn-credentials"]["post"]["parameters"])
+    assert any(p["name"] == "slot" and p["schema"]["default"] == 1
+               for p in paths[group + "/calls"]["post"]["parameters"])
     for (path, method), statuses in attachment_routes.items():
         op = paths[path][method]
         assert op["tags"] == ["Attachments"]

@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from uuid import UUID
 
-from sqlalchemy import Text, cast, func, select
+from sqlalchemy import Text, cast, func, select, text
 from sqlalchemy.orm import Session
 
 from ..models import BrowserDevice, BrowserLiveConnection, VoiceCall, VoiceParticipant
@@ -45,8 +45,17 @@ def notify_socket(db: Session, socket_id: UUID, body: str) -> None:
     """Split ASCII JSON below NOTIFY's byte limit. All chunks commit together."""
     if not body.isascii() or not 0 < len(body) <= 65536:
         raise ValueError("Invalid live frame")
-    if db.get_bind().dialect.name == "postgresql":
-        count = (len(body) + 7499) // 7500
-        for index in range(count):
-            chunk = body[index * 7500:(index + 1) * 7500]
-            _ = db.execute(select(func.pg_notify(CHANNEL, f"{socket_id}:{index}/{count}:{chunk}")))
+    if db.get_bind().dialect.name != "postgresql":
+        return
+    if len(body) <= 7500:
+        _ = db.execute(select(func.pg_notify(CHANNEL, f"{socket_id}:0/1:{body}")))
+        return
+    # A large SDP still takes a single database round trip. Ordinality
+    # preserves order, and indices prevent NOTIFY folding repeated chunks.
+    count = (len(body) + 7499) // 7500
+    chunks = [f"{socket_id}:{i}/{count}:{body[i * 7500:(i + 1) * 7500]}" for i in range(count)]
+    _ = db.execute(text("""
+        SELECT pg_notify(:channel, parts.payload)
+        FROM unnest(CAST(:chunks AS text[])) WITH ORDINALITY AS parts(payload, n)
+        ORDER BY parts.n
+    """), {"channel": CHANNEL, "chunks": chunks})

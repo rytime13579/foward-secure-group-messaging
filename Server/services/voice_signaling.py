@@ -1,5 +1,6 @@
 """Bind one live socket to a lease and relay signed, current peer traffic."""
 
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 import json
 from uuid import UUID, uuid4
@@ -65,30 +66,39 @@ def bind(db: Session, token: str | None, socket_id: UUID, request: Bind) -> Boun
         return Bound(call_id=call.call_id, participant=voice.peer(participant, caller.username, True))
 
 
+@dataclass(frozen=True)
+class AuthorizedPair:
+    sender: VoiceParticipant
+    recipient: VoiceParticipant
+    identity: TrustedIdentity
+    expected: VoiceContext
+
+
 def _pair(db: Session, frame: SignedSignal, socket_id: UUID, *, outbound: bool,
-          at: datetime) -> tuple[VoiceParticipant, VoiceParticipant, bytes] | None:
+          at: datetime) -> AuthorizedPair | None:
     """One query for both leases, group and roster, session digests and current presence."""
     ctx = frame.signal.context
     rows = db.execute(
         voice_access.connected(ctx.group_id, at)
-        .with_only_columns(VoiceParticipant, BrowserDevice.signing_public_key)
+        .with_only_columns(VoiceParticipant, BrowserDevice.signing_public_key, ChatGroup.group_id)
         .where(VoiceParticipant.call_id == UUID(ctx.call_id),
                VoiceParticipant.device_id.in_((ctx.sender_device_id, ctx.recipient_device_id)))
     ).tuples()
-    pair = {p.device_id: (p, key) for p, key in rows}
+    pair = {p.device_id: (p, key, group_id) for p, key, group_id in rows}
     if len(pair) != 2:
         return None
-    sender, key = pair[ctx.sender_device_id]
-    recipient, _ = pair[ctx.recipient_device_id]
+    sender, key, group_id = pair[ctx.sender_device_id]
+    recipient = pair[ctx.recipient_device_id][0]
     if (recipient.socket_id if outbound else sender.socket_id) != socket_id:
         return None
-    if ctx != VoiceContext(
-        ctx.group_id, str(sender.call_id), str(sender.account_id), sender.device_id, str(sender.generation),
+    expected = VoiceContext(
+        group_id, str(sender.call_id), str(sender.account_id), sender.device_id, str(sender.generation),
         str(recipient.account_id), recipient.device_id, str(recipient.generation),
         voice_connection_id(str(sender.generation), str(recipient.generation)),
-    ):
+    )
+    if ctx != expected:
         return None
-    return sender, recipient, key
+    return AuthorizedPair(sender, recipient, TrustedIdentity(sender.device_id.encode(), key), expected)
 
 
 def relay(db: Session, socket_id: UUID, account_id: UUID, device_id: str, frame: SignedSignal) -> bool:
@@ -108,14 +118,12 @@ def relay(db: Session, socket_id: UUID, account_id: UUID, device_id: str, frame:
         pair = _pair(db, frame, socket_id, outbound=False, at=at)
         if pair is None:
             return False
-        sender, recipient, key = pair
-        identity = TrustedIdentity(sender.device_id.encode(), key)
-        if not verify_voice_signal(signal, decode_binary(frame.signature), identity, ctx,
-                                   last_sequence=sender.last_sequence, now=int(at.timestamp())):
+        if not verify_voice_signal(signal, decode_binary(frame.signature), pair.identity, pair.expected,
+                                   last_sequence=pair.sender.last_sequence, now=int(at.timestamp())):
             return False
-        sender.last_sequence = signal.sequence
-        assert recipient.socket_id is not None
-        notify_socket(db, recipient.socket_id, wire)
+        pair.sender.last_sequence = signal.sequence
+        assert pair.recipient.socket_id is not None
+        notify_socket(db, pair.recipient.socket_id, wire)
         return True
 
 
@@ -144,9 +152,8 @@ def deliverable(body: str, socket_id: UUID, device_id: str, token: str | None) -
             pair = _pair(db, event, socket_id, outbound=True, at=at)
             if pair is None:
                 return False
-            sender, recipient, _ = pair
             return (
-                recipient.device_id == device_id and sender.last_sequence >= event.signal.sequence
+                pair.recipient.device_id == device_id and pair.sender.last_sequence >= event.signal.sequence
                 and abs(int(at.timestamp()) - event.signal.issued_at) <= 60
             )
         session = browser_auth.find_session(db, token)

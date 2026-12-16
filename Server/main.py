@@ -42,7 +42,11 @@ app = FastAPI(
         {"name": "Invitations", "description": "Approve and claim signed packages for group membership."},
         {"name": "Groups", "description": "Group registration and founder-published epoch rosters."},
         {"name": "Messages", "description": "Ciphertext storage and membership-scoped transcripts."},
-        {"name": "Voice", "description": "Group voice call leases and temporary ICE credentials for approved browsers."},
+        {"name": "Voice", "description": (
+            "Approved browser sessions with current group and encryption roster membership. "
+            "POST requires the configured Origin and X-Chat-CSRF: 1. Send no request body. "
+            "Start or join, then bind the generation on /api/browser/live with the voice.v1 subprotocol."
+        )},
         {"name": "Attachments", "description": "Resumable encrypted uploads and authorized ciphertext downloads."},
     ],
 )
